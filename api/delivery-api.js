@@ -1,6 +1,8 @@
 /**
- * DC BRAND - DELIVERY + PAYMENT API (CORRIGIDO)
- * ✅ AGORA RETORNA TODAS AS OPÇÕES: Sedex + PAC + E-Sedex
+ * DC BRAND - DELIVERY + PAYMENT API v2.2
+ * - Frete: cotação real da SuperFrete (sem valores inventados quando falha)
+ * - Pagamento: link de produção do Mercado Pago quando o token é de produção
+ * - Diagnóstico: GET /api/v1/diagnostico
  */
 
 const express = require('express');
@@ -18,12 +20,126 @@ app.use(cors({
   credentials: true
 }));
 
-const MP_ACCESS_TOKEN = process.env.MERCADO_PAGO_ACCESS_TOKEN;
+const MP_ACCESS_TOKEN = (process.env.MERCADO_PAGO_ACCESS_TOKEN || '').trim();
 const MP_API_BASE = 'https://api.mercadopago.com';
-const SUPERFRETE_API_KEY = process.env.SUPERFRETE_API_KEY;
-const SUPERFRETE_API_BASE = 'https://api.superfrete.com';
-const CORREIOS_CEP_ORIGEM = process.env.CORREIOS_CEP_ORIGEM || '50010020';
+// Token de teste do Mercado Pago começa com "TEST-"; o de produção, com "APP_USR-".
+const MP_MODO_TESTE = MP_ACCESS_TOKEN.startsWith('TEST-');
+
+const SUPERFRETE_API_KEY = (process.env.SUPERFRETE_API_KEY || '').trim();
+// Produção: https://api.superfrete.com | Sandbox: https://sandbox.superfrete.com
+// (o token é diferente em cada ambiente)
+const SUPERFRETE_API_BASE = (process.env.SUPERFRETE_API_BASE || 'https://api.superfrete.com').replace(/\/+$/, '');
+const SUPERFRETE_USER_AGENT = process.env.SUPERFRETE_USER_AGENT || 'DCBrand/1.0 (contato@dcbrand.com.br)';
+const CORREIOS_CEP_ORIGEM = (process.env.CORREIOS_CEP_ORIGEM || '50010020').replace(/\D/g, '');
+
+// Caixa padrão (cm). Correios recusa caixas abaixo de 2 x 11 x 16 cm.
+const CAIXA_PADRAO = {
+  height: Number(process.env.CAIXA_ALTURA_CM || 10),
+  width: Number(process.env.CAIXA_LARGURA_CM || 11),
+  length: Number(process.env.CAIXA_COMPRIMENTO_CM || 16)
+};
+
+// URLs do Mercado Pago (configuráveis no Vercel)
+const FRONTEND_URL = (process.env.FRONTEND_URL || 'https://dcbrand-test.lovable.app').replace(/\/+$/, '');
+const MP_NOTIFICATION_URL = process.env.MP_NOTIFICATION_URL || '';
+
 const NEIGHBORHOODS = require('./delivery-neighborhoods.json') || [];
+
+/**
+ * Cota o frete na SuperFrete. Devolve { ok, options, erro, detalhe }.
+ * Não inventa valores: se a SuperFrete falhar, ok = false e o motivo vem em erro/detalhe.
+ */
+async function cotarSuperFrete({ cep_destino, weight_kg, height, width, length }) {
+  if (!SUPERFRETE_API_KEY) {
+    return { ok: false, erro: 'SUPERFRETE_API_KEY não configurada no servidor' };
+  }
+  const payload = {
+    from: { postal_code: CORREIOS_CEP_ORIGEM },
+    to: { postal_code: String(cep_destino).replace(/\D/g, '') },
+    services: '1,2,17', // 1=PAC, 2=SEDEX, 17=Mini Envios (conforme a SuperFrete)
+    options: { own_hand: false, receipt: false, insurance_value: 0, use_insurance_value: false },
+    package: {
+      height: Number(height) || CAIXA_PADRAO.height,
+      width: Number(width) || CAIXA_PADRAO.width,
+      length: Number(length) || CAIXA_PADRAO.length,
+      weight: Number(weight_kg)
+    }
+  };
+
+  try {
+    const response = await axios.post(`${SUPERFRETE_API_BASE}/api/v0/calculator`, payload, {
+      timeout: 15000,
+      headers: {
+        'Authorization': `Bearer ${SUPERFRETE_API_KEY}`,
+        'User-Agent': SUPERFRETE_USER_AGENT,
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      }
+    });
+
+    // A SuperFrete devolve uma lista de serviços (aceita também { data: [...] } por garantia)
+    const corpo = response.data;
+    const lista = Array.isArray(corpo) ? corpo
+      : Array.isArray(corpo?.data) ? corpo.data
+      : Array.isArray(corpo?.services) ? corpo.services
+      : [];
+
+    const options = lista
+      .filter(c => !c.has_error && !c.error && c.price != null && !isNaN(parseFloat(c.price)))
+      .map(c => ({
+        service_code: c.id ?? c.service_code ?? null,
+        service_id: c.id ?? c.service_id ?? null,
+        service_name: c.name || c.service_name || 'Serviço',
+        carrier: c.company?.name || null,
+        price: Math.round(parseFloat(c.price) * 100) / 100,
+        estimated_days: Number(c.delivery_time ?? c.delivery_range?.max ?? c.estimated_days ?? 0)
+      }));
+
+    if (!options.length) {
+      const erros = lista.filter(c => c.has_error || c.error).map(c => `${c.name || c.id}: ${c.error || 'erro'}`);
+      console.error('SuperFrete sem serviços disponíveis:', JSON.stringify(corpo).slice(0, 1000));
+      return {
+        ok: false,
+        erro: 'Nenhum serviço de frete disponível para este CEP/pacote',
+        detalhe: erros.length ? erros : corpo
+      };
+    }
+    return { ok: true, options };
+  } catch (error) {
+    const status = error.response?.status;
+    const detalhe = error.response?.data || error.message;
+    console.error('SuperFrete error:', status, JSON.stringify(detalhe).slice(0, 1000));
+    return {
+      ok: false,
+      erro: status === 401 || status === 403
+        ? 'Token da SuperFrete recusado (confira se é o token de PRODUÇÃO e se a URL é a de produção)'
+        : 'Falha ao consultar a SuperFrete',
+      status,
+      detalhe
+    };
+  }
+}
+
+function respostaFrete(res, tipoCampo, cotacao, total_value) {
+  if (!cotacao.ok) {
+    return res.status(502).json({
+      success: false,
+      error: cotacao.erro,
+      details: cotacao.detalhe,
+      upstream_status: cotacao.status
+    });
+  }
+  const cheapest = cotacao.options.reduce((min, c) => (c.price < min.price ? c : min), cotacao.options[0]);
+  return res.json({
+    success: true,
+    data: {
+      [tipoCampo.chave]: tipoCampo.valor,
+      options: cotacao.options,
+      default_option: cheapest,
+      final_total: (Number(total_value) || 0) + cheapest.price
+    }
+  });
+}
 
 // ============================================================================
 // 🚚 DELIVERIES
@@ -72,85 +188,14 @@ app.post('/api/v1/deliveries/calculate-motoboy', (req, res) => {
  */
 app.post('/api/v1/deliveries/calculate-correios', async (req, res) => {
   try {
-    const { cep_destino, weight_kg, total_value } = req.body;
-
+    const { cep_destino, weight_kg, total_value, height, width, length } = req.body;
     if (!cep_destino || !weight_kg) {
-      return res.status(400).json({
-        success: false,
-        error: 'cep_destino e weight_kg são obrigatórios'
-      });
+      return res.status(400).json({ success: false, error: 'cep_destino e weight_kg são obrigatórios' });
     }
-
-    const superfrete_payload = {
-      from: { postal_code: CORREIOS_CEP_ORIGEM },
-      to: { postal_code: cep_destino },
-      services: '1,2,17', // 1=Sedex, 2=PAC, 17=E-Sedex
-      options: {
-        own_hand: false,
-        receipt: false,
-        insurance_value: 0,
-        use_insurance_value: false
-      },
-      package: {
-        height: 10,
-        width: 10,
-        length: 10,
-        weight: weight_kg
-      }
-    };
-
-    console.log('SuperFrete request:', superfrete_payload);
-
-    const response = await axios.post(
-      `${SUPERFRETE_API_BASE}/api/v0/calculator`,
-      superfrete_payload,
-      {
-        headers: {
-          'Authorization': `Bearer ${SUPERFRETE_API_KEY}`,
-          'Content-Type': 'application/json'
-        }
-      }
-    );
-
-    // ✅ TODAS as opções retornadas
-    const carriers = response.data.data || [];
-    
-    const options = carriers.map(c => ({
-      service_code: c.service_code,
-      service_name: c.service_name || 'Serviço Desconhecido',
-      price: parseFloat(c.price),
-      estimated_days: c.estimated_days || 0,
-      service_id: c.service_id
-    }));
-
-    const cheapest = options.reduce((min, current) => 
-      current.price < min.price ? current : min
-    );
-
-    res.json({
-      success: true,
-      data: {
-        method: 'superfrete',
-        options: options, // ✅ ARRAY COM TODAS!
-        default_option: cheapest,
-        final_total: (total_value || 0) + cheapest.price
-      }
-    });
-
+    const cotacao = await cotarSuperFrete({ cep_destino, weight_kg, height, width, length });
+    return respostaFrete(res, { chave: 'method', valor: 'superfrete' }, cotacao, total_value);
   } catch (error) {
-    console.error('SuperFrete error:', error.message);
-    res.json({
-      success: true,
-      data: {
-        method: 'superfrete',
-        options: [
-          { service_name: 'Sedex (estimado)', price: 30, estimated_days: 3 },
-          { service_name: 'PAC (estimado)', price: 15, estimated_days: 7 }
-        ],
-        final_total: (total_value || 0) + 15,
-        warning: 'Valores estimados'
-      }
-    });
+    res.status(500).json({ success: false, error: error.message });
   }
 });
 
@@ -189,67 +234,11 @@ app.post('/api/v1/deliveries/quote', async (req, res) => {
 
     if (type === 'correios') {
       if (!cep_destino || !weight_kg) {
-        return res.status(400).json({
-          success: false,
-          error: 'cep_destino e weight_kg são obrigatórios'
-        });
+        return res.status(400).json({ success: false, error: 'cep_destino e weight_kg são obrigatórios' });
       }
-
-      const superfrete_payload = {
-        from: { postal_code: CORREIOS_CEP_ORIGEM },
-        to: { postal_code: cep_destino },
-        services: '1,2,17',
-        options: { own_hand: false, receipt: false, insurance_value: 0, use_insurance_value: false },
-        package: { height: 10, width: 10, length: 10, weight: weight_kg }
-      };
-
-      try {
-        const response = await axios.post(
-          `${SUPERFRETE_API_BASE}/api/v0/calculator`,
-          superfrete_payload,
-          {
-            headers: {
-              'Authorization': `Bearer ${SUPERFRETE_API_KEY}`,
-              'Content-Type': 'application/json'
-            }
-          }
-        );
-
-        const carriers = response.data.data || [];
-        const options = carriers.map(c => ({
-          service_code: c.service_code,
-          service_name: c.service_name || 'Serviço Desconhecido',
-          price: parseFloat(c.price),
-          estimated_days: c.estimated_days || 0
-        }));
-
-        const cheapest = options.reduce((min, current) => 
-          current.price < min.price ? current : min
-        );
-
-        return res.json({
-          success: true,
-          data: {
-            type: 'correios',
-            options: options, // ✅ TODAS AS OPÇÕES!
-            default_option: cheapest,
-            final_total: (total_value || 0) + cheapest.price
-          }
-        });
-      } catch (error) {
-        console.error('SuperFrete error:', error.message);
-        return res.json({
-          success: true,
-          data: {
-            type: 'correios',
-            options: [
-              { service_name: 'Sedex (estimado)', price: 30, estimated_days: 3 },
-              { service_name: 'PAC (estimado)', price: 15, estimated_days: 7 }
-            ],
-            final_total: (total_value || 0) + 15
-          }
-        });
-      }
+      const { height, width, length } = req.body;
+      const cotacao = await cotarSuperFrete({ cep_destino, weight_kg, height, width, length });
+      return respostaFrete(res, { chave: 'type', valor: 'correios' }, cotacao, total_value);
     }
 
     res.status(400).json({ success: false, error: 'type inválido' });
@@ -289,16 +278,21 @@ app.post('/api/v1/payments/create-preference', async (req, res) => {
       payer: {
         name: customer_name || 'Cliente',
         email: customer_email,
-        phone: { area_code: '85', number: customer_phone?.replace(/\D/g, '') || '00000000000' }
+        phone: (() => {
+          const tel = (customer_phone || '').replace(/\D/g, '').replace(/^55(?=\d{10,11}$)/, '');
+          return tel.length >= 10
+            ? { area_code: tel.slice(0, 2), number: tel.slice(2) }
+            : { area_code: '81', number: tel || '000000000' };
+        })()
       },
       back_urls: {
-        success: 'https://dcbrand-test.lovable.app/checkout/success',
-        failure: 'https://dcbrand-test.lovable.app/checkout/failure',
-        pending: 'https://dcbrand-test.lovable.app/checkout/pending'
+        success: `${FRONTEND_URL}/checkout/success`,
+        failure: `${FRONTEND_URL}/checkout/failure`,
+        pending: `${FRONTEND_URL}/checkout/pending`
       },
       auto_return: 'approved',
       external_reference: order_id || `order-${Date.now()}`,
-      notification_url: 'https://dcbrand-delivery-api-hl25.vercel.app/api/v1/payments/webhook',
+      ...(MP_NOTIFICATION_URL ? { notification_url: MP_NOTIFICATION_URL } : {}),
       statement_descriptor: 'DC BRAND BELEZA',
       metadata: { delivery_fee: delivery_fee || 0, subtotal: subtotal || 0, total: total }
     };
@@ -309,17 +303,25 @@ app.post('/api/v1/payments/create-preference', async (req, res) => {
 
     const preference_data = response.data;
 
+    // Com token de PRODUÇÃO, o link certo é o init_point. O front (Lovable) redireciona para
+    // sandbox_checkout_url, então, em produção, esse campo também recebe o link real.
+    const url_teste = preference_data.sandbox_init_point;
+    const url_real = preference_data.init_point;
+    const url = MP_MODO_TESTE ? url_teste : url_real;
+
     res.json({
       success: true,
       data: {
         preference_id: preference_data.id,
-        checkout_url: preference_data.init_point,
-        sandbox_checkout_url: preference_data.sandbox_init_point,
+        checkout_url: url,
+        sandbox_checkout_url: url,
+        modo: MP_MODO_TESTE ? 'teste' : 'producao',
         total: total,
         order_id: order_id
       }
     });
   } catch (error) {
+    console.error('Mercado Pago error:', error.response?.status, JSON.stringify(error.response?.data || error.message).slice(0, 1000));
     res.status(500).json({
       success: false,
       error: 'Erro ao processar pagamento',
@@ -376,7 +378,36 @@ app.post('/api/v1/deliveries/neighborhoods-by-cep', async (req, res) => {
 });
 
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok', version: '2.1', features: ['deliveries', 'payments'] });
+  res.json({ status: 'ok', version: '2.2', features: ['deliveries', 'payments'] });
+});
+
+/**
+ * Diagnóstico de configuração (não mostra tokens): qual ambiente cada integração está usando
+ * e uma cotação de teste na SuperFrete. Abra no navegador: /api/v1/diagnostico?cep=01153000
+ */
+app.get('/api/v1/diagnostico', async (req, res) => {
+  const cep = (req.query.cep || '01153000').toString();
+  const cotacao = await cotarSuperFrete({ cep_destino: cep, weight_kg: 0.3 });
+  res.json({
+    mercado_pago: {
+      token_configurado: Boolean(MP_ACCESS_TOKEN),
+      tipo_token: MP_ACCESS_TOKEN ? MP_ACCESS_TOKEN.split('-')[0] : null, // TEST ou APP_USR
+      modo: MP_MODO_TESTE ? 'teste (sandbox)' : 'producao',
+      frontend_url: FRONTEND_URL,
+      notification_url: MP_NOTIFICATION_URL || '(não enviada)'
+    },
+    superfrete: {
+      token_configurado: Boolean(SUPERFRETE_API_KEY),
+      base_url: SUPERFRETE_API_BASE,
+      cep_origem: CORREIOS_CEP_ORIGEM,
+      caixa_padrao_cm: CAIXA_PADRAO,
+      cotacao_teste: cotacao.ok
+        ? { ok: true, opcoes: cotacao.options }
+        : { ok: false, erro: cotacao.erro, status: cotacao.status, detalhe: cotacao.detalhe }
+    },
+    vercel_env: process.env.VERCEL_ENV || null,
+    deploy: process.env.VERCEL_GIT_COMMIT_SHA ? process.env.VERCEL_GIT_COMMIT_SHA.slice(0, 7) : null
+  });
 });
 
 app.get('/', (req, res) => {
