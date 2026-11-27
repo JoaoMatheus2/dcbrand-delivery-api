@@ -1,6 +1,39 @@
 const Product = require('../models/Product');
 
 // ==========================================
+// Helpers de imagem/variação
+// ==========================================
+// Aceita imagens como string (URL) ou objeto {url, alt, isMain}; descarta vazias.
+function normalizarImagens(imagens, altPadrao) {
+  if (!Array.isArray(imagens)) return [];
+  const lista = imagens
+    .map(img => (typeof img === 'string' ? { url: img } : (img || {})))
+    .filter(img => img.url)
+    .map(img => ({ url: img.url, alt: img.alt || altPadrao || '', isMain: Boolean(img.isMain) }));
+  if (lista.length && !lista.some(i => i.isMain)) lista[0].isMain = true;
+  return lista;
+}
+
+function novoIdVariacao() {
+  return `var-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+}
+
+// Garante id único e imagens no formato certo em cada variação recebida do front.
+function normalizarVariacoes(variacoes, produto) {
+  if (!Array.isArray(variacoes)) return [];
+  const usados = new Set();
+  return variacoes.map(v => {
+    const variacao = { ...v };
+    if (!variacao.id || usados.has(variacao.id)) variacao.id = novoIdVariacao();
+    usados.add(variacao.id);
+    if (variacao.images !== undefined) {
+      variacao.images = normalizarImagens(variacao.images, variacao.name || produto?.name);
+    }
+    return variacao;
+  });
+}
+
+// ==========================================
 // GET - Listar Todos os Produtos
 // ==========================================
 exports.listProducts = async (req, res) => {
@@ -80,6 +113,11 @@ exports.createProduct = async (req, res) => {
         // Se já é objeto, retorna como está
         return img;
       });
+    }
+
+    // ✅ Variações: id único por variação + imagens no formato {url, alt, isMain}
+    if (Array.isArray(productData.variants)) {
+      productData.variants = normalizarVariacoes(productData.variants, productData);
     }
 
     const product = new Product(productData);
@@ -162,7 +200,15 @@ exports.updateProduct = async (req, res) => {
     // ✅ ADICIONA ISSO: Atualizar variants com images
     if (variants !== undefined && Array.isArray(variants)) {
       variants.forEach(updatedVariant => {
-        const existingVariant = product.variants.find(v => v.id === updatedVariant.id);
+        const existingVariant = updatedVariant.id
+          ? product.variants.find(v => v.id === updatedVariant.id)
+          : null;
+        if (!existingVariant) {
+          // ✅ Variação nova (sem id ou com id que não existe): adiciona em vez de ignorar
+          const [nova] = normalizarVariacoes([updatedVariant], product);
+          product.variants.push(nova);
+          return;
+        }
         if (existingVariant) {
           // Atualiza todos os campos da variante
           if (updatedVariant.name) existingVariant.name = updatedVariant.name;
@@ -176,7 +222,7 @@ exports.updateProduct = async (req, res) => {
           
           // ✅ Atualiza images da variante
           if (updatedVariant.images !== undefined) {
-            existingVariant.images = updatedVariant.images;
+            existingVariant.images = normalizarImagens(updatedVariant.images, existingVariant.name || product.name);
           }
         }
       });
@@ -219,7 +265,7 @@ exports.deleteProduct = async (req, res) => {
 // POST - Adicionar Variação
 exports.addVariant = async (req, res) => {
   try {
-    const { name, sku, price, discount, color, colorHex, size, stock } = req.body;
+    const { name, sku, price, discount, color, colorHex, size, stock, images } = req.body;
     
     const product = await Product.findById(req.params.id);
     if (!product) {
@@ -227,7 +273,8 @@ exports.addVariant = async (req, res) => {
     }
     
     const variant = {
-      id: `var-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+      id: novoIdVariacao(),
+      images: normalizarImagens(images, name || product.name),
       name: name || 'Variação',
       sku: sku || `${product.sku}-var-${Date.now()}`,
       price: price || product.price,
@@ -257,7 +304,7 @@ exports.addVariant = async (req, res) => {
 exports.updateVariant = async (req, res) => {
   try {
     const { id, variantId } = req.params;
-    const { name, sku, price, discount, color, colorHex, size, stock } = req.body;
+    const { name, sku, price, discount, color, colorHex, size, stock, images } = req.body;
     
     const product = await Product.findById(id);
     if (!product) {
@@ -278,6 +325,8 @@ exports.updateVariant = async (req, res) => {
     if (colorHex) variant.colorHex = colorHex;
     if (size) variant.size = size;
     if (stock !== undefined) variant.stock = stock;
+    // ✅ Imagens da variação (antes eram ignoradas nesta rota)
+    if (images !== undefined) variant.images = normalizarImagens(images, variant.name || product.name);
     
     await product.save();
     

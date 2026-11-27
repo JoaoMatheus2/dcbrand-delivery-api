@@ -38,7 +38,8 @@ const productSchema = new mongoose.Schema({
 
   // ✅ VARIAÇÕES
   variants: [{
-  id: { type: String, default: () => `var-${Date.now()}` },
+  // id único mesmo quando várias variações são criadas no mesmo milissegundo
+  id: { type: String, default: () => `var-${Date.now()}-${Math.random().toString(36).substr(2, 9)}` },
   name: String,
   sku: String,
   price: Number,
