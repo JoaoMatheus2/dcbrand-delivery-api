@@ -179,7 +179,11 @@ class OrderController {
       if (b.shipping_service_id || b.shippingServiceId) order.shipping_service_id = Number(b.shipping_service_id || b.shippingServiceId);
       const pk = b.shipping_package || b.shippingPackage;
       if (pk) order.shipping_package = pk;
-      if (b.cpf) { order.customer = order.customer || {}; order.customer.cpf = String(b.cpf); }
+      order.customer = order.customer || {};
+      if (b.cpf) order.customer.cpf = String(b.cpf);
+      if (b.name) order.customer.name = String(b.name).trim();
+      if (b.email) order.customer.email = String(b.email).trim();
+      if (b.phone) order.customer.phone = String(b.phone);
 
       try {
         const envio = await criarEnvio(order, { pagar: b.pagar });

@@ -98,6 +98,8 @@ function montarEnvio(order) {
   if (!end.zipCode || end.zipCode.length !== 8) faltando.push('CEP');
   const servico = idDoServico(order);
   if (!servico) faltando.push('serviço (PAC/SEDEX/Mini Envios)');
+  // a SuperFrete exige nome e sobrenome do destinatário
+  if (String(order.customer?.name || '').trim().split(/\s+/).length < 2) faltando.push('nome completo do cliente');
   if (faltando.length) throw new Error(`Pedido sem dados para a etiqueta: ${faltando.join(', ')}`);
 
   const tel = soDigitos(order.customer?.phone).replace(/^55(?=\d{10,11}$)/, '');
@@ -114,7 +116,8 @@ function montarEnvio(order) {
       city: end.city,
       state_abbr: String(end.state).toUpperCase().slice(0, 2),
       postal_code: end.zipCode,
-      email: order.customer?.email || undefined,
+      // e-mail inválido (ex.: "sem-email@mercadopago") faz a SuperFrete recusar a etiqueta: só envia se for válido
+      email: /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(order.customer?.email || '') ? order.customer.email : undefined,
       phone: tel.length === 10 || tel.length === 11 ? tel : undefined,
       document: doc.length === 11 || doc.length === 14 ? doc : undefined
     },
