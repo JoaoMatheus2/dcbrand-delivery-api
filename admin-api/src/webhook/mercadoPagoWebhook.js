@@ -1,61 +1,29 @@
 // admin-api/src/webhook/mercadoPagoWebhook.js
+// Recebe o aviso do Mercado Pago. O aviso só traz o id do pagamento: os dados de verdade
+// (status, valor, external_reference) são buscados na API do Mercado Pago com o token da loja,
+// então um aviso falso não consegue aprovar pedido.
 
-const Order = require('../models/Order');
-const Product = require('../models/Product');
-const emailService = require('../services/emailService'); // ✨ NOVO
+const { processarPagamento } = require('../services/mercadoPagoPedidos');
 
 async function mercadoPagoWebhook(req, res) {
   try {
-    const { type, data } = req.body;
+    // formato novo: body { type: 'payment', data: { id } } ou query ?type=payment&data.id=...
+    // formato antigo (IPN): query ?topic=payment&id=...
+    const tipo = req.body?.type || req.query.type || req.query.topic || req.body?.topic;
+    const id = req.body?.data?.id || req.query['data.id'] || req.query.id || req.body?.resource?.toString().split('/').pop();
 
-    console.log('🔔 Webhook MP recebido:', type, data?.id);
-
-    if (type === 'payment') {
-      const paymentId = data.id;
-      const externalReference = data.external_reference;
-
-      let order = await Order.findOne({ externalReference });
-
-      if (!order) {
-        order = new Order({
-          orderId: paymentId,
-          externalReference,
-          payment: { mpPaymentId: paymentId }
-        });
-      }
-
-      const mpStatus = data.status;
-      
-      order.paymentStatus = mpStatus;
-      order.payment.mpPaymentId = paymentId;
-
-      if (mpStatus === 'approved') {
-        order.status = 'approved';
-        order.approvedAt = new Date();
-        
-        // Decrementar estoque
-        if (order.items?.length > 0) {
-          for (const item of order.items) {
-            await Product.updateOne(
-              { _id: item.productId, 'variants.id': item.variantId },
-              { $inc: { 'variants.$.stock': -item.quantity } }
-            );
-          }
-        }
-
-        // ✨ ENVIAR EMAILS
-        await emailService.sendSaleNotificationToAdmin(order);
-        await emailService.sendOrderConfirmationToCustomer(order);
-      }
-
-      await order.save();
-      console.log('✅ Pedido atualizado:', order._id);
+    if (tipo !== 'payment' || !id) {
+      // merchant_order e outros tipos: só confirma o recebimento
+      return res.status(200).json({ ok: true, ignorado: tipo || 'sem tipo' });
     }
 
-    res.status(200).json({ message: 'Webhook processado' });
+    const { order, status } = await processarPagamento(id);
+    console.log(`🔔 MP pagamento ${id}: ${status} -> pedido ${order.externalReference}`);
+    return res.status(200).json({ ok: true, pedido: order.externalReference, status });
   } catch (error) {
-    console.error('❌ Erro no webhook:', error);
-    res.status(500).json({ error: error.message });
+    // 500 faz o Mercado Pago tentar de novo mais tarde
+    console.error('❌ Erro no webhook MP:', error.response?.status, error.response?.data || error.message);
+    return res.status(500).json({ error: error.message });
   }
 }
 

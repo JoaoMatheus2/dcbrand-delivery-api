@@ -33,9 +33,24 @@ app.use('/api/admin/auth', authRoutes);
 app.use('/api/admin/products', authenticate, require('./routes/products'));
 // Rotas de Pedidos
 const orderRoutes = require('./routes/orders');
-app.post('/api/admin/orders/webhook', (req, res, next) => {
+// Aviso do Mercado Pago (SEM auth: o pagamento é conferido direto na API do Mercado Pago)
+app.post('/api/admin/orders/webhook', (req, res) => {
   require('./webhook/mercadoPagoWebhook')(req, res);
-}); // SEM AUTH para webhook
+});
+
+// Envio do pedido pelo site no momento da compra (SEM auth). Só cria/atualiza pedido
+// "aguardando pagamento"; nunca aprova — quem aprova é o aviso do Mercado Pago.
+app.post('/api/store/orders', async (req, res) => {
+  try {
+    const orderController = require('./controllers/orderController');
+    const order = await orderController.upsertPedidoDoSite({ ...req.body, source: 'website' }, req);
+    res.status(201).json({ success: true, order_id: order.externalReference, status: order.status,
+                           paymentStatus: order.paymentStatus });
+  } catch (error) {
+    res.status(400).json({ success: false, error: error.message });
+  }
+});
+
 app.use('/api/admin/orders', authenticate, orderRoutes); // COM AUTH
 
 // ============================================

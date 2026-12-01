@@ -1,5 +1,56 @@
 const Order = require('../models/Order');
 const Product = require('../models/Product');
+const { normalizarEndereco, criarEnvio } = require('../services/superFrete');
+
+// Cria ou completa o pedido enviado pelo site (chave = id do pedido da loja)
+async function upsertPedidoDoSite(body, req) {
+  const ref = body.externalReference || body.external_reference || body.order_id || body.orderId;
+  if (!ref) throw new Error('Informe o id do pedido da loja (externalReference ou order_id) — o mesmo enviado ao Mercado Pago');
+  if (!body.customer?.email || !body.customer?.name) throw new Error('customer.name e customer.email são obrigatórios');
+  if (!Array.isArray(body.items) || !body.items.length) throw new Error('items é obrigatório');
+
+  const pk = body.shippingPackage || body.shipping_package;
+  const dados = {
+    customer: body.customer,
+    items: body.items,
+    shippingAddress: normalizarEndereco(body.shippingAddress || body.shipping_address),
+    subtotal: Number(body.subtotal || 0),
+    shipping: Number(body.shipping ?? body.delivery_fee ?? 0),
+    discount: Number(body.discount || 0),
+    total: Number(body.total || 0),
+    shipping_method: body.shippingMethod || body.shipping_method || body.delivery_method || 'moto_boy',
+    shipping_service_id: Number(body.shippingServiceId || body.shipping_service_id) || undefined,
+    shipping_service_name: body.shippingServiceName || body.shipping_service_name || undefined,
+    shipping_package: pk && (pk.weight || pk.height) ? {
+      height: Number(pk.height) || undefined, width: Number(pk.width) || undefined,
+      length: Number(pk.length) || undefined, weight: Number(pk.weight) || undefined
+    } : undefined,
+    notes: body.notes,
+    source: body.source || 'website'
+  };
+  // não apaga o que o aviso do Mercado Pago já gravou com campos que o site não mandou
+  Object.keys(dados).forEach(k => dados[k] === undefined && delete dados[k]);
+
+  let order = await Order.findOne({ externalReference: String(ref) });
+  if (order) {
+    // já existe (ex.: criado pelo aviso do Mercado Pago): completa os dados sem mexer no pagamento
+    Object.assign(order, dados);
+  } else {
+    order = new Order({
+      ...dados,
+      orderId: String(ref),
+      externalReference: String(ref),
+      status: 'pending',
+      paymentStatus: 'pending',
+      payment: { method: body.payment?.method, installments: body.payment?.installments || 1,
+                 mpPreferenceId: body.payment?.mpPreferenceId || body.preference_id },
+      ipAddress: req?.ip,
+      userAgent: req?.headers?.['user-agent']
+    });
+  }
+  await order.save();
+  return order;
+}
 
 class OrderController {
   
@@ -88,45 +139,57 @@ class OrderController {
     }
   }
 
-  // 💾 Criar pedido manualmente (ou via webhook)
+  // 💾 Criar/atualizar pedido vindo do site (ou manual).
+  // Usa o id do pedido da loja (externalReference / order_id) como chave: mandar o mesmo
+  // pedido de novo atualiza em vez de duplicar. Status de pagamento NÃO é aceito daqui —
+  // só o aviso do Mercado Pago aprova um pedido.
   async createOrder(req, res) {
     try {
-      const {
-        customer,
-        items,
-        shippingAddress,
-        subtotal,
-        shipping = 0,
-        discount = 0,
-        total,
-        payment,
-        shippingMethod = 'moto_boy',
-        source = 'api'
-      } = req.body;
+      const order = await upsertPedidoDoSite(req.body, req);
+      res.status(201).json({ message: 'Pedido registrado', order });
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  }
 
-      // Gerar ID único
-      const externalReference = `ORD-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+  // 🔄 Busca no Mercado Pago os pagamentos dos últimos dias e registra os que faltam
+  async syncMercadoPago(req, res) {
+    try {
+      const dias = Math.min(Number(req.query.dias || req.body?.dias || 7), 90);
+      const { sincronizar } = require('../services/mercadoPagoPedidos');
+      const resultados = await sincronizar(dias);
+      res.json({ dias, processados: resultados.length, resultados });
+    } catch (error) {
+      res.status(500).json({ error: error.response?.data?.message || error.message });
+    }
+  }
 
-      const order = new Order({
-        orderId: req.body.orderId || externalReference,
-        externalReference,
-        customer,
-        items,
-        shippingAddress,
-        subtotal,
-        shipping,
-        discount,
-        total,
-        payment,
-        shipping_method: shippingMethod,
-        source,
-        ipAddress: req.ip,
-        userAgent: req.headers['user-agent']
-      });
+  // 📦 Cria (ou tenta de novo) a etiqueta na SuperFrete para um pedido pago.
+  // Body opcional para completar o que faltar: { shippingAddress, shipping_service_id, shipping_package, cpf, pagar }
+  async criarEnvioSuperFrete(req, res) {
+    try {
+      const order = await Order.findById(req.params.id);
+      if (!order) return res.status(404).json({ error: 'Pedido não encontrado' });
+      if (order.paymentStatus !== 'approved') {
+        return res.status(400).json({ error: 'O pagamento deste pedido não está aprovado' });
+      }
+      const b = req.body || {};
+      const end = normalizarEndereco(b.shippingAddress || b.shipping_address);
+      if (end) order.shippingAddress = { ...(order.shippingAddress?.toObject?.() || order.shippingAddress || {}), ...end };
+      if (b.shipping_service_id || b.shippingServiceId) order.shipping_service_id = Number(b.shipping_service_id || b.shippingServiceId);
+      const pk = b.shipping_package || b.shippingPackage;
+      if (pk) order.shipping_package = pk;
+      if (b.cpf) { order.customer = order.customer || {}; order.customer.cpf = String(b.cpf); }
 
-      await order.save();
-
-      res.status(201).json({ message: 'Pedido criado', order });
+      try {
+        const envio = await criarEnvio(order, { pagar: b.pagar });
+        await order.save();
+        res.json({ message: envio.jaExistia ? 'Etiqueta já existia' : 'Etiqueta criada na SuperFrete', envio, order });
+      } catch (e) {
+        order.shipping_error = e.message;
+        await order.save();
+        res.status(400).json({ error: e.message });
+      }
     } catch (error) {
       res.status(500).json({ error: error.message });
     }
@@ -224,4 +287,6 @@ class OrderController {
   }
 }
 
-module.exports = new OrderController();
+const controller = new OrderController();
+controller.upsertPedidoDoSite = upsertPedidoDoSite;
+module.exports = controller;

@@ -3,8 +3,8 @@ const mongoose = require('mongoose');
 const orderItemSchema = new mongoose.Schema({
   productId: {
     type: mongoose.Schema.Types.ObjectId,
-    ref: 'Product',
-    required: true
+    ref: 'Product'
+    // não obrigatório: pedido criado pelo aviso do Mercado Pago pode não ter o id do produto
   },
   productName: String,
   variantId: String,
@@ -32,6 +32,10 @@ const orderSchema = new mongoose.Schema({
     enum: ['pending', 'processing', 'approved', 'rejected', 'refunded'],
     default: 'pending'
   },
+  mpStatus: String,          // status original do Mercado Pago (approved, in_process, ...)
+  mpStatusDetail: String,
+  stockDecremented: { type: Boolean, default: false }, // estoque já baixado (evita baixar 2x)
+  emailsSent: { type: Boolean, default: false },
   
   // Cliente
   customer: {
@@ -64,12 +68,18 @@ const orderSchema = new mongoose.Schema({
   total: { type: Number, required: true },
   
   // Frete
-  shipping_method: {
-    type: String,
-    enum: ['moto_boy', 'superfrete', 'pickup'],
-    default: 'moto_boy'
+  shipping_method: { type: String, default: 'moto_boy' }, // moto_boy | superfrete | pickup | ...
+  shipping_service_id: Number,   // serviço escolhido na cotação: 1 PAC, 2 SEDEX, 17 Mini Envios
+  shipping_service_name: String,
+  shipping_package: {            // caixa usada na cotação (cm / kg)
+    height: Number, width: Number, length: Number, weight: Number
   },
-  shipping_id: String, // ID do SuperFrete se aplicável
+  shipping_id: String, // ID da etiqueta na SuperFrete
+  shipping_status: String,       // pending (no carrinho da SuperFrete) | paid | ...
+  shipping_label_price: Number,  // custo da etiqueta na SuperFrete
+  shipping_label_url: String,    // PDF da etiqueta (quando paga)
+  shipping_error: String,        // por que a etiqueta não foi criada/paga
+  shipping_created_at: Date,
   shipping_tracking: String, // código de rastreamento
   
   // Pagamento
@@ -98,7 +108,8 @@ const orderSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 // Índices para buscas rápidas
-orderSchema.index({ orderId: 1 });
+orderSchema.index({ externalReference: 1 });
+orderSchema.index({ 'payment.mpPaymentId': 1 });
 orderSchema.index({ 'customer.email': 1 });
 orderSchema.index({ status: 1 });
 orderSchema.index({ paymentStatus: 1 });

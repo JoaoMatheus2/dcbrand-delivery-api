@@ -1,5 +1,5 @@
 /**
- * DC BRAND - DELIVERY + PAYMENT API v2.2
+ * DC BRAND - DELIVERY + PAYMENT API v2.3
  * - Frete: cotação real da SuperFrete (sem valores inventados quando falha)
  * - Pagamento: link de produção do Mercado Pago quando o token é de produção
  * - Diagnóstico: GET /api/v1/diagnostico
@@ -41,7 +41,9 @@ const CAIXA_PADRAO = {
 
 // URLs do Mercado Pago (configuráveis no Vercel)
 const FRONTEND_URL = (process.env.FRONTEND_URL || 'https://dcbrand-test.lovable.app').replace(/\/+$/, '');
-const MP_NOTIFICATION_URL = process.env.MP_NOTIFICATION_URL || '';
+// Aviso de pagamento do Mercado Pago -> painel (admin-api). Registra a venda mesmo se o cliente
+// não voltar para o site.
+const MP_NOTIFICATION_URL = process.env.MP_NOTIFICATION_URL || 'https://dcbrand-api.vercel.app/api/admin/orders/webhook';
 
 const NEIGHBORHOODS = require('./delivery-neighborhoods.json') || [];
 
@@ -247,13 +249,67 @@ app.post('/api/v1/deliveries/quote', async (req, res) => {
   }
 });
 
+
+// Correios/SuperFrete precisa ter frete cobrado
+const ENTREGA_COM_FRETE = /correio|superfrete|\bpac\b|sedex|mini ?envio/i;
+const centavos = v => Math.round((Number(v) || 0) * 100);
+
+/**
+ * Itens cobrados no Mercado Pago: produtos + frete + taxa do cartão.
+ * Se o front não mandar delivery_fee mas o total for maior que produtos + taxa, a diferença
+ * vira o frete, para o valor cobrado bater com o total mostrado ao cliente.
+ */
+function montarItensMP({ items, card_tax, delivery_fee, total, delivery_method, nomeServico }) {
+  const mp_items = items.map(item => ({
+    title: item.name || 'Produto DC Brand',
+    quantity: Number(item.quantity) || 1,
+    unit_price: Number(item.price) || 0,
+    picture_url: item.picture_url || 'https://dcbrand.lovable.app/logo.png'
+  }));
+  const somaProdutos = mp_items.reduce((s, i) => s + centavos(i.unit_price) * i.quantity, 0);
+  const taxa = centavos(card_tax);
+  let frete = centavos(delivery_fee);
+  let aviso = null;
+
+  if (!frete && total) {
+    const diferenca = centavos(total) - somaProdutos - taxa;
+    if (diferenca > 0) {
+      frete = diferenca;
+      aviso = `delivery_fee não enviado; usando a diferença do total como frete (R$ ${(diferenca / 100).toFixed(2)})`;
+    }
+  }
+  if (!frete && delivery_method && ENTREGA_COM_FRETE.test(String(delivery_method))) {
+    aviso = 'BLOQUEADO: entrega pelos Correios sem valor de frete. Envie delivery_fee com o preço da opção escolhida.';
+  }
+
+  if (frete > 0) {
+    const servico = nomeServico || delivery_method || 'entrega';
+    mp_items.push({ title: `Frete (${servico})`, quantity: 1, unit_price: frete / 100 });
+  }
+  if (taxa > 0) {
+    mp_items.push({ title: 'Taxa de Cartão', quantity: 1, unit_price: taxa / 100 });
+  }
+
+  const cobrado = somaProdutos + frete + taxa;
+  if (total && cobrado !== centavos(total) && !aviso) {
+    aviso = `soma cobrada (R$ ${(cobrado / 100).toFixed(2)}) diferente do total enviado (R$ ${Number(total).toFixed(2)})`;
+  }
+  return { mp_items, frete: frete / 100, aviso };
+}
+
 // ============================================================================
 // 💳 PAYMENTS
 // ============================================================================
 
 app.post('/api/v1/payments/create-preference', async (req, res) => {
   try {
-    const { order_id, customer_name, customer_email, customer_phone, items, subtotal, delivery_fee, card_tax, total } = req.body;
+    const { order_id, customer_name, customer_email, customer_phone, customer_cpf, items, subtotal, card_tax, total,
+            shipping_address, delivery_method } = req.body;
+    // aceita os nomes que o front costuma usar para o frete escolhido
+    const delivery_fee = req.body.delivery_fee ?? req.body.shipping_fee ?? req.body.shipping_price ?? req.body.frete;
+    const servicoFrete = req.body.shipping_service_id ?? req.body.service_id ?? req.body.shipping_option?.service_id ?? null;
+    const nomeServico = req.body.shipping_service_name ?? req.body.shipping_option?.service_name ?? null;
+    const pacoteFrete = req.body.shipping_package ?? req.body.package ?? null;
 
     if (!customer_email || !items || !total) {
       return res.status(400).json({
@@ -262,15 +318,12 @@ app.post('/api/v1/payments/create-preference', async (req, res) => {
       });
     }
 
-    const mp_items = items.map(item => ({
-      title: item.name || 'Produto DC Brand',
-      quantity: item.quantity || 1,
-      unit_price: item.price || 0,
-      picture_url: item.picture_url || 'https://dcbrand.lovable.app/logo.png'
-    }));
-
-    if (card_tax && card_tax > 0) {
-      mp_items.push({ title: 'Taxa de Cartão', quantity: 1, unit_price: card_tax });
+    const { mp_items, frete, aviso } = montarItensMP({ items, card_tax, delivery_fee, total, delivery_method, nomeServico });
+    if (aviso) {
+      console.warn(`create-preference ${order_id || ''}: ${aviso}`);
+      if (aviso.startsWith('BLOQUEADO')) {
+        return res.status(400).json({ success: false, error: aviso.replace(/^BLOQUEADO: /, '') });
+      }
     }
 
     const preference = {
@@ -283,7 +336,9 @@ app.post('/api/v1/payments/create-preference', async (req, res) => {
           return tel.length >= 10
             ? { area_code: tel.slice(0, 2), number: tel.slice(2) }
             : { area_code: '81', number: tel || '000000000' };
-        })()
+        })(),
+        ...(String(customer_cpf || '').replace(/\D/g, '').length === 11
+          ? { identification: { type: 'CPF', number: String(customer_cpf).replace(/\D/g, '') } } : {})
       },
       back_urls: {
         success: `${FRONTEND_URL}/checkout/success`,
@@ -294,7 +349,25 @@ app.post('/api/v1/payments/create-preference', async (req, res) => {
       external_reference: order_id || `order-${Date.now()}`,
       ...(MP_NOTIFICATION_URL ? { notification_url: MP_NOTIFICATION_URL } : {}),
       statement_descriptor: 'DC BRAND BELEZA',
-      metadata: { delivery_fee: delivery_fee || 0, subtotal: subtotal || 0, total: total }
+      // dados do pedido junto do pagamento: se o site não enviar o pedido ao painel,
+      // o aviso do Mercado Pago consegue montar o pedido sozinho
+      metadata: {
+        delivery_fee: frete, subtotal: subtotal || 0, total: total,
+        customer_name: customer_name || null, customer_email: customer_email || null,
+        customer_phone: customer_phone || null,
+        customer_cpf: customer_cpf ? String(customer_cpf).replace(/\D/g, '') : null,
+        delivery_method: delivery_method || null,
+        shipping_service_id: servicoFrete != null ? Number(servicoFrete) : null,
+        shipping_service_name: nomeServico,
+        shipping_package: pacoteFrete,
+        shipping_address: shipping_address || null,
+        items: (items || []).map(i => ({
+          product_id: i.product_id || i.productId || null,
+          variant_id: i.variant_id || i.variantId || null,
+          name: i.name || null, variant_name: i.variant_name || i.variantName || null,
+          price: i.price || 0, quantity: i.quantity || 1
+        }))
+      }
     };
 
     const response = await axios.post(`${MP_API_BASE}/checkout/preferences`, preference, {
@@ -317,6 +390,7 @@ app.post('/api/v1/payments/create-preference', async (req, res) => {
         sandbox_checkout_url: url,
         modo: MP_MODO_TESTE ? 'teste' : 'producao',
         total: total,
+        frete_cobrado: frete,
         order_id: order_id
       }
     });
@@ -378,7 +452,7 @@ app.post('/api/v1/deliveries/neighborhoods-by-cep', async (req, res) => {
 });
 
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok', version: '2.2', features: ['deliveries', 'payments'] });
+  res.json({ status: 'ok', version: '2.3', features: ['deliveries', 'payments'] });
 });
 
 /**
@@ -420,3 +494,4 @@ app.listen(PORT, () => {
 });
 
 module.exports = app;
+module.exports.montarItensMP = montarItensMP;

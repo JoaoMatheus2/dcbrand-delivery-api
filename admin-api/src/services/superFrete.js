@@ -1,0 +1,184 @@
+// admin-api/src/services/superFrete.js
+// Cria o envio (etiqueta) na SuperFrete para pedidos pagos com entrega pelos Correios.
+// Contrato: https://developers.superfrete.com/openapi.yaml
+//   POST /api/v0/cart      -> cria a etiqueta (status "pending", aparece no carrinho do painel)
+//   POST /api/v0/checkout  -> paga a etiqueta com o saldo da carteira (só se SUPERFRETE_PAGAR_ETIQUETA=true)
+
+const axios = require('axios');
+
+const BASE = (process.env.SUPERFRETE_API_BASE || 'https://api.superfrete.com').replace(/\/+$/, '');
+const USER_AGENT = process.env.SUPERFRETE_USER_AGENT || 'DCBrand/1.0 (contato@dcbrand.com.br)';
+
+// 1 = PAC, 2 = SEDEX, 17 = Mini Envios
+const SERVICOS = { PAC: 1, SEDEX: 2, MINI: 17 };
+
+const soDigitos = v => String(v ?? '').replace(/\D/g, '');
+
+function headers() {
+  const t = (process.env.SUPERFRETE_API_KEY || '').trim();
+  if (!t) throw new Error('SUPERFRETE_API_KEY não configurada na admin-api');
+  return {
+    Authorization: `Bearer ${t}`,
+    'User-Agent': USER_AGENT,
+    'Content-Type': 'application/json',
+    Accept: 'application/json'
+  };
+}
+
+// Entrega que precisa de etiqueta (Correios via SuperFrete)
+function ehEntregaCorreios(order) {
+  const txt = `${order.shipping_method || ''} ${order.shipping_service_name || ''}`;
+  return Boolean(order.shipping_service_id) || /correio|superfrete|\bpac\b|sedex|mini ?envio/i.test(txt);
+}
+
+// Aceita o endereço em vários formatos (site, metadata do Mercado Pago, ViaCEP)
+function normalizarEndereco(a) {
+  if (!a || typeof a !== 'object') return undefined;
+  const e = {
+    street: a.street || a.address || a.logradouro || a.rua,
+    number: a.number || a.numero,
+    complement: a.complement || a.complemento,
+    neighborhood: a.neighborhood || a.district || a.bairro,
+    city: a.city || a.cidade || a.localidade,
+    state: a.state || a.uf || a.state_abbr || a.estado,
+    zipCode: soDigitos(a.zipCode || a.zip_code || a.cep || a.postal_code) || undefined
+  };
+  Object.keys(e).forEach(k => (e[k] === undefined || e[k] === '') && delete e[k]);
+  return Object.keys(e).length ? e : undefined;
+}
+
+function idDoServico(order) {
+  const id = Number(order.shipping_service_id);
+  if (id) return id;
+  const txt = `${order.shipping_service_name || ''} ${order.shipping_method || ''}`;
+  if (/sedex/i.test(txt)) return SERVICOS.SEDEX;
+  if (/mini/i.test(txt)) return SERVICOS.MINI;
+  if (/\bpac\b/i.test(txt)) return SERVICOS.PAC;
+  return null;
+}
+
+function pacote(order) {
+  const p = order.shipping_package || {};
+  // Correios recusa caixa abaixo de 2 x 11 x 16 cm
+  return {
+    height: Math.max(Number(p.height) || Number(process.env.CAIXA_ALTURA_CM) || 10, 2),
+    width: Math.max(Number(p.width) || Number(process.env.CAIXA_LARGURA_CM) || 11, 11),
+    length: Math.max(Number(p.length) || Number(process.env.CAIXA_COMPRIMENTO_CM) || 16, 16),
+    weight: Number(p.weight) || Number(process.env.SUPERFRETE_PESO_PADRAO_KG) || 0.3
+  };
+}
+
+function remetente() {
+  const r = {
+    name: process.env.SUPERFRETE_REMETENTE_NOME,
+    address: process.env.SUPERFRETE_REMETENTE_ENDERECO,
+    number: process.env.SUPERFRETE_REMETENTE_NUMERO,
+    complement: process.env.SUPERFRETE_REMETENTE_COMPLEMENTO,
+    district: process.env.SUPERFRETE_REMETENTE_BAIRRO,
+    city: process.env.SUPERFRETE_REMETENTE_CIDADE,
+    state_abbr: (process.env.SUPERFRETE_REMETENTE_UF || '').toUpperCase(),
+    postal_code: soDigitos(process.env.SUPERFRETE_REMETENTE_CEP || process.env.CORREIOS_CEP_ORIGEM),
+    phone: soDigitos(process.env.SUPERFRETE_REMETENTE_TELEFONE) || undefined,
+    email: process.env.SUPERFRETE_REMETENTE_EMAIL || undefined
+  };
+  const faltando = ['name', 'address', 'district', 'city', 'state_abbr', 'postal_code']
+    .filter(k => !r[k]).map(k => `SUPERFRETE_REMETENTE_${{ name: 'NOME', address: 'ENDERECO', district: 'BAIRRO', city: 'CIDADE', state_abbr: 'UF', postal_code: 'CEP' }[k]}`);
+  if (faltando.length) throw new Error(`Remetente incompleto na admin-api: configure ${faltando.join(', ')}`);
+  return r;
+}
+
+/** Monta o corpo do POST /api/v0/cart. Lança erro dizendo o que falta. */
+function montarEnvio(order) {
+  const end = normalizarEndereco(order.shippingAddress) || {};
+  const faltando = [];
+  if (!end.street) faltando.push('rua');
+  if (!end.neighborhood) faltando.push('bairro');
+  if (!end.city) faltando.push('cidade');
+  if (!end.state) faltando.push('UF');
+  if (!end.zipCode || end.zipCode.length !== 8) faltando.push('CEP');
+  const servico = idDoServico(order);
+  if (!servico) faltando.push('serviço (PAC/SEDEX/Mini Envios)');
+  if (faltando.length) throw new Error(`Pedido sem dados para a etiqueta: ${faltando.join(', ')}`);
+
+  const tel = soDigitos(order.customer?.phone).replace(/^55(?=\d{10,11}$)/, '');
+  const doc = soDigitos(order.customer?.cpf || order.customer?.document);
+
+  const corpo = {
+    from: remetente(),
+    to: {
+      name: order.customer?.name || 'Cliente',
+      address: end.street,
+      number: end.number || 'S/N',
+      complement: end.complement || undefined,
+      district: end.neighborhood,
+      city: end.city,
+      state_abbr: String(end.state).toUpperCase().slice(0, 2),
+      postal_code: end.zipCode,
+      email: order.customer?.email || undefined,
+      phone: tel.length === 10 || tel.length === 11 ? tel : undefined,
+      document: doc.length === 11 || doc.length === 14 ? doc : undefined
+    },
+    service: servico,
+    volumes: pacote(order),
+    options: {
+      insurance_value: null,
+      use_insurance_value: false,
+      receipt: false,
+      own_hand: false
+    },
+    platform: 'DC Brand'
+  };
+
+  // Declaração de conteúdo: nos Correios exige CPF/CNPJ do destinatário
+  if (corpo.to.document) {
+    corpo.products = (order.items || []).map(i => ({
+      name: [i.productName, i.variantName].filter(Boolean).join(' - ').slice(0, 100) || 'Produto',
+      quantity: Number(i.quantity) || 1,
+      unitary_value: Number(i.finalPrice ?? i.price) || 0
+    }));
+  }
+  return corpo;
+}
+
+/**
+ * Cria a etiqueta na SuperFrete e grava o id no pedido (não salva o pedido; quem chama salva).
+ * Não cria duas vezes: se o pedido já tem shipping_id, não faz nada.
+ */
+async function criarEnvio(order, { pagar } = {}) {
+  if (order.shipping_id) return { jaExistia: true, id: order.shipping_id };
+
+  const corpo = montarEnvio(order);
+  let r;
+  try {
+    r = await axios.post(`${BASE}/api/v0/cart`, corpo, { headers: headers(), timeout: 20000 });
+  } catch (e) {
+    const det = e.response?.data ? JSON.stringify(e.response.data).slice(0, 500) : e.message;
+    throw new Error(`SuperFrete recusou a etiqueta (${e.response?.status || 'sem resposta'}): ${det}`);
+  }
+  const envio = r.data || {};
+  if (!envio.id) throw new Error(`SuperFrete não devolveu o id da etiqueta: ${JSON.stringify(envio).slice(0, 300)}`);
+
+  order.shipping_id = String(envio.id);
+  order.shipping_label_price = Number(envio.price) || undefined;
+  order.shipping_status = envio.status || 'pending';
+  order.shipping_error = undefined;
+  order.shipping_created_at = new Date();
+
+  const pagarAgora = pagar ?? String(process.env.SUPERFRETE_PAGAR_ETIQUETA).toLowerCase() === 'true';
+  if (pagarAgora) {
+    try {
+      const c = await axios.post(`${BASE}/api/v0/checkout`, { orders: [order.shipping_id] },
+        { headers: headers(), timeout: 20000 });
+      const pago = c.data?.purchase?.orders?.[0] || {};
+      order.shipping_status = c.data?.purchase?.status || 'paid';
+      order.shipping_tracking = pago.tracking || order.shipping_tracking;
+      order.shipping_label_url = pago.print?.url || order.shipping_label_url;
+    } catch (e) {
+      // etiqueta criada, mas não paga (ex.: saldo insuficiente): fica no carrinho do painel
+      order.shipping_error = `Etiqueta criada, mas não paga: ${e.response?.data?.message || e.response?.data?.error || e.message}`;
+    }
+  }
+  return { id: order.shipping_id, status: order.shipping_status, price: order.shipping_label_price };
+}
+
+module.exports = { criarEnvio, montarEnvio, ehEntregaCorreios, normalizarEndereco };
