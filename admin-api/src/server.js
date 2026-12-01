@@ -20,7 +20,8 @@ app.use((req, res, next) => {
 // app.use(cors({
 //   origin: process.env.CORS_ORIGIN?.split(',') || '*'
 // }));
-app.use(express.json({ limit: '50mb' }));
+// guarda o corpo bruto: a assinatura do aviso da SuperFrete é calculada sobre ele
+app.use(express.json({ limit: '50mb', verify: (req, res, buf) => { req.rawBody = buf; } }));
 
 // Conectar banco (sem derrubar a função se falhar)
 connectDB().catch(() => {});
@@ -48,6 +49,11 @@ const orderRoutes = require('./routes/orders');
 // Aviso do Mercado Pago (SEM auth: o pagamento é conferido direto na API do Mercado Pago)
 app.post('/api/admin/orders/webhook', (req, res) => {
   require('./webhook/mercadoPagoWebhook')(req, res);
+});
+
+// Aviso da SuperFrete (SEM auth: conferido pela assinatura X-ME-Signature)
+app.post('/api/superfrete/webhook', (req, res) => {
+  require('./webhook/superFreteWebhook')(req, res);
 });
 
 // Envio do pedido pelo site no momento da compra (SEM auth). Só cria/atualiza pedido

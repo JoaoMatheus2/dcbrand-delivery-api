@@ -216,7 +216,7 @@ class OrderController {
           }
         });
       }
-      for (const k of ['shipping_method', 'shipping_service_name', 'shipping_tracking', 'adminNotes', 'notes']) {
+      for (const k of ['shipping_method', 'shipping_service_name', 'shipping_tracking', 'shipping_status', 'adminNotes', 'notes']) {
         if (b[k] !== undefined) order[k] = b[k];
       }
       if (b.shipping_service_id !== undefined) order.shipping_service_id = Number(b.shipping_service_id) || undefined;
@@ -226,6 +226,49 @@ class OrderController {
       res.json({ message: 'Pedido atualizado', order });
     } catch (error) {
       res.status(400).json({ error: error.message });
+    }
+  }
+
+  // 🔄 Atualiza o status das etiquetas consultando a SuperFrete (conciliação; cobre avisos perdidos)
+  async syncSuperFrete(req, res) {
+    try {
+      const { consultarEnvio, aplicarStatusEnvio } = require('../services/superFrete');
+      const pedidos = await Order.find({
+        shipping_id: { $exists: true, $ne: null },
+        shipping_status: { $nin: ['delivered', 'cancelled'] }
+      }).limit(200);
+      const resultados = [];
+      for (const order of pedidos) {
+        try {
+          const info = await consultarEnvio(order.shipping_id);
+          const antes = order.shipping_status;
+          aplicarStatusEnvio(order, info);
+          await order.save();
+          resultados.push({ pedido: order.externalReference, etiqueta: order.shipping_id, antes,
+                            agora: order.shipping_status, rastreio: order.shipping_tracking || null });
+        } catch (e) {
+          resultados.push({ pedido: order.externalReference, etiqueta: order.shipping_id,
+                            erro: e.response?.data?.message || e.message });
+        }
+      }
+      res.json({ verificados: resultados.length, resultados });
+    } catch (error) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+
+  // 🔔 Cadastra na SuperFrete o aviso de mudanças das etiquetas (fazer uma vez)
+  async configurarWebhookSuperFrete(req, res) {
+    try {
+      const { criarWebhookApp } = require('../services/superFrete');
+      const url = req.body?.url || `https://${req.headers.host}/api/superfrete/webhook`;
+      const app = await criarWebhookApp(url);
+      res.json({
+        message: 'Aviso cadastrado. Copie o secret_token para SUPERFRETE_WEBHOOK_SECRET no Vercel e faça Redeploy (ele só aparece agora).',
+        id: app.id, url: app.url, events: app.events, secret_token: app.secret_token
+      });
+    } catch (error) {
+      res.status(error.response?.status || 500).json({ error: error.response?.data || error.message });
     }
   }
 

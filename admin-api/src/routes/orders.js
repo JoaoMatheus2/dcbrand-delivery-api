@@ -7,6 +7,8 @@ const router = express.Router();
 
 router.get('/', (req, res) => orderController.listOrders(req, res));
 router.get('/dashboard/stats', (req, res) => orderController.getDashboardStats(req, res));
+router.post('/sync-superfrete', (req, res) => orderController.syncSuperFrete(req, res));
+router.post('/superfrete/webhook-setup', (req, res) => orderController.configurarWebhookSuperFrete(req, res));
 router.post('/sync-mercadopago', (req, res) => orderController.syncMercadoPago(req, res));
 router.get('/:id', (req, res) => orderController.getOrder(req, res));
 router.put('/:id/status', (req, res) => orderController.updateOrderStatus(req, res));

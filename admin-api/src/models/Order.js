@@ -81,6 +81,8 @@ const orderSchema = new mongoose.Schema({
   shipping_error: String,        // por que a etiqueta não foi criada/paga
   shipping_created_at: Date,
   shipping_tracking: String, // código de rastreamento
+  shipping_tracking_url: String, // página de rastreio (quando postado)
+  shipping_last_event: String,   // última movimentação informada pela transportadora
   
   // Pagamento
   payment: {
@@ -110,6 +112,7 @@ const orderSchema = new mongoose.Schema({
 // Índices para buscas rápidas
 orderSchema.index({ externalReference: 1 });
 orderSchema.index({ 'payment.mpPaymentId': 1 });
+orderSchema.index({ shipping_id: 1 });
 orderSchema.index({ 'customer.email': 1 });
 orderSchema.index({ status: 1 });
 orderSchema.index({ paymentStatus: 1 });

@@ -190,3 +190,68 @@ async function criarEnvio(order, { pagar } = {}) {
 }
 
 module.exports = { criarEnvio, montarEnvio, ehEntregaCorreios, normalizarEndereco };
+
+// ============================================================================
+// Acompanhamento do envio (webhook da SuperFrete + conciliação)
+// ============================================================================
+
+// ordem dos estados da etiqueta; eventos podem chegar fora de ordem, então nunca "volta"
+const ORDEM = { pending: 0, created: 0, released: 1, paid: 1, generated: 2, posted: 3, delivered: 4 };
+const NOME_STATUS = {
+  pending: 'pending', created: 'pending', released: 'paid', paid: 'paid',
+  generated: 'generated', posted: 'posted', delivered: 'delivered',
+  canceled: 'cancelled', cancelled: 'cancelled', expired: 'cancelled'
+};
+
+/** Aplica no pedido o estado da etiqueta vindo do webhook (data) ou da consulta (order/info). */
+function aplicarStatusEnvio(order, d) {
+  const novo = NOME_STATUS[String(d.status || '').toLowerCase()];
+  const atual = order.shipping_status || 'pending';
+  if (novo === 'cancelled') {
+    if ((ORDEM[atual] ?? 0) < ORDEM.posted) order.shipping_status = 'cancelled';
+  } else if (novo && (ORDEM[novo] ?? 0) >= (ORDEM[atual] ?? 0)) {
+    order.shipping_status = novo;
+  }
+  if (d.tracking) order.shipping_tracking = d.tracking;
+  if (d.tracking_url) order.shipping_tracking_url = d.tracking_url;
+  if (d.print?.url) order.shipping_label_url = d.print.url;
+  if (d.posted_at && !order.shippedAt) order.shippedAt = new Date(d.posted_at);
+  if (order.shipping_status === 'posted' && !order.shippedAt) order.shippedAt = new Date();
+  if (order.shipping_status === 'delivered') {
+    order.deliveredAt = order.deliveredAt || new Date(d.delivered_at || Date.now());
+    if (order.status === 'approved') order.status = 'completed';
+  }
+  order.shipping_error = order.shipping_status === 'cancelled' ? 'Etiqueta cancelada na SuperFrete' : undefined;
+}
+
+/** Valida a assinatura X-ME-Signature (HMAC-SHA256, hex, sobre o corpo bruto). */
+function assinaturaValida(corpoBruto, assinatura) {
+  const segredo = (process.env.SUPERFRETE_WEBHOOK_SECRET || '').trim();
+  if (!segredo || !corpoBruto || !assinatura) return false;
+  const crypto = require('crypto');
+  const esperado = crypto.createHmac('sha256', segredo).update(corpoBruto).digest('hex');
+  const a = Buffer.from(esperado, 'utf8');
+  const b = Buffer.from(String(assinatura).trim().toLowerCase(), 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+async function consultarEnvio(id) {
+  const r = await axios.get(`${BASE}/api/v0/order/info/${encodeURIComponent(id)}`, { headers: headers(), timeout: 15000 });
+  return r.data || {};
+}
+
+/** Cadastra na SuperFrete a URL que recebe os avisos. Devolve o secret_token (aparece só uma vez). */
+async function criarWebhookApp(url) {
+  const r = await axios.post(`${BASE}/api/v0/webhook`, {
+    name: 'DC Brand painel',
+    url,
+    events: ['order.created', 'order.released', 'order.generated', 'order.posted',
+             'order.delivered', 'order.cancelled', 'tracking.updated']
+  }, { headers: headers(), timeout: 15000 });
+  return r.data;
+}
+
+module.exports.aplicarStatusEnvio = aplicarStatusEnvio;
+module.exports.assinaturaValida = assinaturaValida;
+module.exports.consultarEnvio = consultarEnvio;
+module.exports.criarWebhookApp = criarWebhookApp;
