@@ -10,6 +10,7 @@ router.get('/dashboard/stats', (req, res) => orderController.getDashboardStats(r
 router.post('/sync-mercadopago', (req, res) => orderController.syncMercadoPago(req, res));
 router.get('/:id', (req, res) => orderController.getOrder(req, res));
 router.put('/:id/status', (req, res) => orderController.updateOrderStatus(req, res));
+router.put('/:id/dados', (req, res) => orderController.corrigirPedido(req, res));
 router.post('/:id/superfrete', (req, res) => orderController.criarEnvioSuperFrete(req, res));
 router.post('/:id/cancel', (req, res) => orderController.cancelOrder(req, res));
 router.post('/', (req, res) => orderController.createOrder(req, res)); // manual / site com token

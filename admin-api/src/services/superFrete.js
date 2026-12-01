@@ -11,6 +11,7 @@ const USER_AGENT = process.env.SUPERFRETE_USER_AGENT || 'DCBrand/1.0 (contato@dc
 
 // 1 = PAC, 2 = SEDEX, 17 = Mini Envios
 const SERVICOS = { PAC: 1, SEDEX: 2, MINI: 17 };
+const NOMES_SERVICO = { 1: 'PAC', 2: 'SEDEX', 17: 'Mini Envios' };
 
 const soDigitos = v => String(v ?? '').replace(/\D/g, '');
 
@@ -162,6 +163,10 @@ async function criarEnvio(order, { pagar } = {}) {
   if (!envio.id) throw new Error(`SuperFrete não devolveu o id da etiqueta: ${JSON.stringify(envio).slice(0, 300)}`);
 
   order.shipping_id = String(envio.id);
+  // deixa o pedido coerente com a etiqueta (pedidos sem forma de entrega ficavam como "moto_boy")
+  if (!order.shipping_method || order.shipping_method === 'moto_boy') order.shipping_method = 'correios';
+  order.shipping_service_id = corpo.service;
+  order.shipping_service_name = order.shipping_service_name || NOMES_SERVICO[corpo.service] || `Serviço ${corpo.service}`;
   order.shipping_label_price = Number(envio.price) || undefined;
   order.shipping_status = envio.status || 'pending';
   order.shipping_error = undefined;

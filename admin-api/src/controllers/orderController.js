@@ -199,6 +199,36 @@ class OrderController {
     }
   }
 
+  // 🛠️ Corrige dados de um pedido (ex.: pedido criado pelo aviso do Mercado Pago sem produto vinculado).
+  // Não mexe em pagamento nem estoque.
+  async corrigirPedido(req, res) {
+    try {
+      const order = await Order.findById(req.params.id);
+      if (!order) return res.status(404).json({ error: 'Pedido não encontrado' });
+      const b = req.body || {};
+
+      if (Array.isArray(b.items)) {
+        b.items.forEach((novo, i) => {
+          const item = order.items[i];
+          if (!item || !novo) return;
+          for (const k of ['productId', 'variantId', 'productName', 'variantName', 'image']) {
+            if (novo[k] !== undefined) item[k] = novo[k];
+          }
+        });
+      }
+      for (const k of ['shipping_method', 'shipping_service_name', 'shipping_tracking', 'adminNotes', 'notes']) {
+        if (b[k] !== undefined) order[k] = b[k];
+      }
+      if (b.shipping_service_id !== undefined) order.shipping_service_id = Number(b.shipping_service_id) || undefined;
+      if (b.shipping !== undefined) order.shipping = Number(b.shipping) || 0;
+
+      await order.save();
+      res.json({ message: 'Pedido atualizado', order });
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  }
+
   // 📊 Dashboard - Estatísticas
   async getDashboardStats(req, res) {
     try {
