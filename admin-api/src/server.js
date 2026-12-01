@@ -22,8 +22,20 @@ app.use((req, res, next) => {
 // }));
 app.use(express.json({ limit: '50mb' }));
 
-// Conectar banco
-connectDB();
+// Conectar banco (sem derrubar a função se falhar)
+connectDB().catch(() => {});
+
+// Rotas que usam o banco esperam a conexão; se o banco estiver fora, responde 503 com o motivo
+const SEM_BANCO = ['/', '/health', '/api/admin/auth/login'];
+app.use(async (req, res, next) => {
+  if (SEM_BANCO.includes(req.path)) return next();
+  try {
+    await connectDB();
+    next();
+  } catch (e) {
+    res.status(503).json({ error: 'Banco de dados indisponível', detalhe: e.message });
+  }
+});
 
 // ============================================
 // ROUTES
@@ -57,10 +69,21 @@ app.use('/api/admin/orders', authenticate, orderRoutes); // COM AUTH
 // HEALTH CHECK
 // ============================================
 
-app.get('/health', (req, res) => {
-  res.json({ 
-    status: 'ok', 
+app.get('/health', async (req, res) => {
+  let banco = 'conectado';
+  try { await connectDB(); } catch (e) { banco = `erro: ${e.message}`; }
+  const tem = k => Boolean((process.env[k] || '').trim());
+  res.json({
+    status: 'ok',
     server: 'admin-api',
+    banco,
+    config: {
+      JWT_SECRET: tem('JWT_SECRET'),
+      MERCADO_PAGO_ACCESS_TOKEN: tem('MERCADO_PAGO_ACCESS_TOKEN'),
+      SUPERFRETE_API_KEY: tem('SUPERFRETE_API_KEY'),
+      SUPERFRETE_REMETENTE_NOME: tem('SUPERFRETE_REMETENTE_NOME')
+    },
+    deploy: process.env.VERCEL_GIT_COMMIT_SHA ? process.env.VERCEL_GIT_COMMIT_SHA.slice(0, 7) : null,
     timestamp: new Date().toISOString()
   });
 });
