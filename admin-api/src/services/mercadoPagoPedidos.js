@@ -118,6 +118,16 @@ function completarComPagamento(order, p) {
   if (!order.customer.phone && meta.customer_phone) order.customer.phone = meta.customer_phone;
 }
 
+// A conta do Mercado Pago recebe também pagamentos que não são da loja (Pix avulso,
+// Mercado Livre...). Só vira pedido o pagamento criado pelo checkout do site.
+function ehPagamentoDaLoja(p) {
+  const meta = p.metadata || {};
+  if (meta.total != null || Array.isArray(meta.items) || meta.delivery_fee != null) return true;
+  const ref = String(p.external_reference || '');
+  // o site usa UUID ou "order-<timestamp>" como id do pedido; Mercado Livre usa só números
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ref) || /^order-/i.test(ref);
+}
+
 /**
  * Processa um pagamento do Mercado Pago: acha (ou cria) o pedido pelo external_reference,
  * atualiza o status e, na primeira vez que fica aprovado, baixa o estoque e manda os e-mails.
@@ -128,6 +138,9 @@ async function processarPagamento(paymentId) {
   const ref = p.external_reference || `MP-${p.id}`;
 
   let order = await Order.findOne({ $or: [{ externalReference: ref }, { 'payment.mpPaymentId': String(p.id) }] });
+  if (!order && !ehPagamentoDaLoja(p)) {
+    return { order: null, status: p.status, ignorado: true };
+  }
   if (!order) {
     order = new Order(pedidoDoPagamento(p));
   } else {
@@ -209,7 +222,12 @@ async function sincronizar(dias = 7) {
     info.total_no_mercado_pago = r.data?.paging?.total ?? info.total_no_mercado_pago;
     for (const p of lista) {
       try {
-        const { order, status } = await processarPagamento(p.id);
+        const { order, status, ignorado } = await processarPagamento(p.id);
+        if (ignorado) {
+          resultados.push({ payment_id: p.id, status, valor: p.transaction_amount, data: p.date_created,
+                            ignorado: 'não é pagamento do site' });
+          continue;
+        }
         resultados.push({ payment_id: p.id, status, valor: p.transaction_amount, data: p.date_created,
                           pedido: order.externalReference, total: order.total,
                           etiqueta: order.shipping_id || null, erro_etiqueta: order.shipping_error || null });

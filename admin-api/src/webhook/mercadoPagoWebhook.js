@@ -17,7 +17,8 @@ async function mercadoPagoWebhook(req, res) {
       return res.status(200).json({ ok: true, ignorado: tipo || 'sem tipo' });
     }
 
-    const { order, status } = await processarPagamento(id);
+    const { order, status, ignorado } = await processarPagamento(id);
+    if (ignorado) return res.status(200).json({ ok: true, ignorado: 'pagamento não é do site' });
     console.log(`🔔 MP pagamento ${id}: ${status} -> pedido ${order.externalReference}`);
     return res.status(200).json({ ok: true, pedido: order.externalReference, status });
   } catch (error) {
