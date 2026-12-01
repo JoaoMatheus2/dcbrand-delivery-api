@@ -157,8 +157,8 @@ class OrderController {
     try {
       const dias = Math.min(Number(req.query.dias || req.body?.dias || 7), 90);
       const { sincronizar } = require('../services/mercadoPagoPedidos');
-      const resultados = await sincronizar(dias);
-      res.json({ dias, processados: resultados.length, resultados });
+      const { info, resultados } = await sincronizar(dias);
+      res.json({ dias, ...info, processados: resultados.length, resultados });
     } catch (error) {
       res.status(500).json({ error: error.response?.data?.message || error.message });
     }

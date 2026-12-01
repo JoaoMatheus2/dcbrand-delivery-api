@@ -194,30 +194,33 @@ async function processarPagamento(paymentId) {
 
 // Busca os pagamentos dos últimos N dias no Mercado Pago e processa cada um
 async function sincronizar(dias = 7) {
-  const inicio = new Date(Date.now() - dias * 24 * 60 * 60 * 1000).toISOString();
-  const fim = new Date().toISOString();
   const resultados = [];
+  const info = { tipo_token: token().split('-')[0], total_no_mercado_pago: 0 };
   let offset = 0;
   for (;;) {
     const r = await axios.get(`${MP_API}/v1/payments/search`, {
       headers: { Authorization: `Bearer ${token()}` },
+      // formato de data aceito pela busca do Mercado Pago
       params: { sort: 'date_created', criteria: 'desc', range: 'date_created',
-                begin_date: inicio, end_date: fim, limit: 50, offset },
+                begin_date: `NOW-${dias}DAYS`, end_date: 'NOW', limit: 50, offset },
       timeout: 20000
     });
     const lista = r.data?.results || [];
+    info.total_no_mercado_pago = r.data?.paging?.total ?? info.total_no_mercado_pago;
     for (const p of lista) {
       try {
         const { order, status } = await processarPagamento(p.id);
-        resultados.push({ payment_id: p.id, status, pedido: order.externalReference, total: order.total });
+        resultados.push({ payment_id: p.id, status, valor: p.transaction_amount, data: p.date_created,
+                          pedido: order.externalReference, total: order.total,
+                          etiqueta: order.shipping_id || null, erro_etiqueta: order.shipping_error || null });
       } catch (e) {
-        resultados.push({ payment_id: p.id, erro: e.message });
+        resultados.push({ payment_id: p.id, status: p.status, valor: p.transaction_amount, erro: e.message });
       }
     }
     offset += lista.length;
     if (!lista.length || offset >= (r.data?.paging?.total || 0)) break;
   }
-  return resultados;
+  return { info, resultados };
 }
 
 module.exports = { processarPagamento, sincronizar };
