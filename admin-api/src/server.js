@@ -56,6 +56,24 @@ app.post('/api/superfrete/webhook', (req, res) => {
   require('./webhook/superFreteWebhook')(req, res);
 });
 
+// "Meus pedidos" do site (SEM auth): status, rastreio e etapas da entrega.
+// Precisa do id do pedido (UUID gerado pelo site) + e-mail do cliente; os dois têm que bater.
+app.get('/api/store/orders/:ref', async (req, res) => {
+  try {
+    const Order = require('./models/Order');
+    const { pedidoParaCliente } = require('./services/superFrete');
+    const email = String(req.query.email || '').trim().toLowerCase();
+    if (!email) return res.status(400).json({ success: false, error: 'Informe o e-mail do cliente (?email=)' });
+    const order = await Order.findOne({ externalReference: String(req.params.ref) });
+    if (!order || String(order.customer?.email || '').trim().toLowerCase() !== email) {
+      return res.status(404).json({ success: false, error: 'Pedido não encontrado' });
+    }
+    res.json({ success: true, data: pedidoParaCliente(order) });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
 // Envio do pedido pelo site no momento da compra (SEM auth). Só cria/atualiza pedido
 // "aguardando pagamento"; nunca aprova — quem aprova é o aviso do Mercado Pago.
 app.post('/api/store/orders', async (req, res) => {

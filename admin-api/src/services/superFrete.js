@@ -179,6 +179,7 @@ async function criarEnvio(order, { pagar } = {}) {
         { headers: headers(), timeout: 20000 });
       const pago = c.data?.purchase?.orders?.[0] || {};
       order.shipping_status = c.data?.purchase?.status || 'paid';
+      registrarEvento(order, 'paid', 'Etiqueta de envio emitida');
       order.shipping_tracking = pago.tracking || order.shipping_tracking;
       order.shipping_label_url = pago.print?.url || order.shipping_label_url;
     } catch (e) {
@@ -203,10 +204,33 @@ const NOME_STATUS = {
   canceled: 'cancelled', cancelled: 'cancelled', expired: 'cancelled'
 };
 
+const DESCRICAO = {
+  paid: 'Etiqueta de envio emitida',
+  generated: 'Pedido embalado, aguardando postagem',
+  posted: 'Pedido postado nos Correios',
+  delivered: 'Pedido entregue',
+  cancelled: 'Envio cancelado'
+};
+
+/** Guarda um passo no histórico do envio, sem repetir o último. */
+function registrarEvento(order, tipo, descricao, at) {
+  if (!descricao) return;
+  order.shipping_events = order.shipping_events || [];
+  const ultimo = order.shipping_events[order.shipping_events.length - 1];
+  if (ultimo && ultimo.descricao === descricao) return;
+  order.shipping_events.push({ at: at ? new Date(at) : new Date(), tipo, descricao });
+}
+
 /** Aplica no pedido o estado da etiqueta vindo do webhook (data) ou da consulta (order/info). */
 function aplicarStatusEnvio(order, d) {
   const novo = NOME_STATUS[String(d.status || '').toLowerCase()];
   const atual = order.shipping_status || 'pending';
+  const dataDoPasso = { paid: d.paid_at, generated: d.generated_at, posted: d.posted_at,
+                        delivered: d.delivered_at, cancelled: d.canceled_at };
+  if (novo && novo !== atual && novo !== 'pending' &&
+      (novo === 'cancelled' ? (ORDEM[atual] ?? 0) < ORDEM.posted : (ORDEM[novo] ?? 0) > (ORDEM[atual] ?? 0))) {
+    registrarEvento(order, novo, DESCRICAO[novo], dataDoPasso[novo]);
+  }
   if (novo === 'cancelled') {
     if ((ORDEM[atual] ?? 0) < ORDEM.posted) order.shipping_status = 'cancelled';
   } else if (novo && (ORDEM[novo] ?? 0) >= (ORDEM[atual] ?? 0)) {
@@ -255,3 +279,65 @@ module.exports.aplicarStatusEnvio = aplicarStatusEnvio;
 module.exports.assinaturaValida = assinaturaValida;
 module.exports.consultarEnvio = consultarEnvio;
 module.exports.criarWebhookApp = criarWebhookApp;
+
+const NOME_PAGAMENTO = { approved: 'Pagamento aprovado', pending: 'Aguardando pagamento',
+  processing: 'Pagamento em análise', rejected: 'Pagamento recusado', refunded: 'Pagamento estornado' };
+
+/**
+ * Visão do pedido para o cliente ("Meus pedidos"): status, rastreio e linha do tempo da entrega.
+ * Não expõe dados internos (notas, ids do Mercado Pago, custo da etiqueta).
+ */
+function pedidoParaCliente(order) {
+  const st = order.shipping_status;
+  const pago = order.paymentStatus === 'approved';
+  const correios = ehEntregaCorreios(order);
+  // pedido trazido do Mercado Pago depois da venda: a data real é a do pagamento
+  const recebido = [order.createdAt, order.approvedAt].filter(Boolean).sort((a, b) => new Date(a) - new Date(b))[0] || null;
+  const etapas = [
+    { chave: 'recebido', titulo: 'Pedido recebido', feito: true, data: recebido },
+    { chave: 'pago', titulo: 'Pagamento aprovado', feito: pago, data: order.approvedAt || null }
+  ];
+  if (correios) {
+    const passo = ORDEM[st] ?? -1;
+    etapas.push(
+      { chave: 'preparando', titulo: 'Preparando envio', feito: pago && (passo >= ORDEM.paid || Boolean(order.shipping_id)),
+        data: order.shipping_created_at || null },
+      { chave: 'postado', titulo: 'Postado nos Correios', feito: passo >= ORDEM.posted, data: order.shippedAt || null },
+      { chave: 'entregue', titulo: 'Entregue', feito: passo >= ORDEM.delivered || order.status === 'completed',
+        data: order.deliveredAt || null }
+    );
+  } else {
+    etapas.push(
+      { chave: 'saiu', titulo: 'Saiu para entrega', feito: Boolean(order.shippedAt), data: order.shippedAt || null },
+      { chave: 'entregue', titulo: 'Entregue', feito: order.status === 'completed', data: order.deliveredAt || null }
+    );
+  }
+  const atual = [...etapas].reverse().find(e => e.feito);
+  return {
+    pedido: order.externalReference,
+    criado_em: recebido,
+    status: order.status === 'cancelled' ? 'Cancelado'
+      : order.status === 'refunded' ? 'Estornado'
+      : (st === 'cancelled' ? 'Envio cancelado' : atual?.titulo),
+    pagamento: NOME_PAGAMENTO[order.paymentStatus] || order.paymentStatus,
+    pago,
+    total_pago: order.total,
+    entrega: {
+      metodo: correios ? 'Correios' : (order.shipping_method || null),
+      servico: order.shipping_service_name || null,
+      codigo_rastreio: order.shipping_tracking || null,
+      link_rastreio: order.shipping_tracking_url || null,
+      ultima_movimentacao: order.shipping_last_event || null,
+      postado_em: order.shippedAt || null,
+      entregue_em: order.deliveredAt || null
+    },
+    etapas,
+    historico: (order.shipping_events || []).map(e => ({ data: e.at, descricao: e.descricao }))
+      .sort((a, b) => new Date(b.data) - new Date(a.data)),
+    itens: (order.items || []).map(i => ({ nome: i.productName, variacao: i.variantName || null,
+                                            quantidade: i.quantity, preco: i.finalPrice ?? i.price }))
+  };
+}
+
+module.exports.registrarEvento = registrarEvento;
+module.exports.pedidoParaCliente = pedidoParaCliente;

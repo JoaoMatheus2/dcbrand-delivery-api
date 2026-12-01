@@ -3,7 +3,7 @@
 // e atualiza o pedido. A assinatura X-ME-Signature é conferida com SUPERFRETE_WEBHOOK_SECRET.
 
 const Order = require('../models/Order');
-const { aplicarStatusEnvio, assinaturaValida } = require('../services/superFrete');
+const { aplicarStatusEnvio, assinaturaValida, registrarEvento } = require('../services/superFrete');
 
 async function superFreteWebhook(req, res) {
   if (!assinaturaValida(req.rawBody, req.headers['x-me-signature'])) {
@@ -20,7 +20,10 @@ async function superFreteWebhook(req, res) {
 
     if (event === 'tracking.updated') {
       if (data.code) order.shipping_tracking = data.code;
-      if (data.status) order.shipping_last_event = String(data.status);
+      if (data.status) {
+        order.shipping_last_event = String(data.status);
+        registrarEvento(order, 'rastreio', String(data.status), data.date || data.created_at || data.updated_at);
+      }
     } else {
       aplicarStatusEnvio(order, data);
     }

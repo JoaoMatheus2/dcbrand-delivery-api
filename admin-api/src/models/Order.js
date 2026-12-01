@@ -83,6 +83,9 @@ const orderSchema = new mongoose.Schema({
   shipping_tracking: String, // código de rastreamento
   shipping_tracking_url: String, // página de rastreio (quando postado)
   shipping_last_event: String,   // última movimentação informada pela transportadora
+  shipping_events: [{            // histórico do envio (mostrado ao cliente em "Meus pedidos")
+    _id: false, at: Date, tipo: String, descricao: String
+  }],
   
   // Pagamento
   payment: {
