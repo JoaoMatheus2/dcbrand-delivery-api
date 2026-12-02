@@ -154,7 +154,7 @@ app.post('/api/v1/deliveries/calculate-correios', async (req, res) => {
       // 17 = Mini Envios
       // 3 = Jadlog
       // 31 = Loggi
-      // 33 = J&T      
+      // 33 = J&T
       options: {
         own_hand: false,
         receipt: false,
@@ -280,9 +280,9 @@ app.post('/api/v1/deliveries/quote', async (req, res) => {
       const superfrete_payload = {
         from: { postal_code: CORREIOS_CEP_ORIGEM },
         to: { postal_code: cep_destino },
-        services: '1,2,17,3,31,33',  // ✅ ADICIONADO LOGGI E JADLOG
+        services: '1,2,17,3,31,33',
         options: { own_hand: false, receipt: false, insurance_value: 0, use_insurance_value: false },
-        package: { height: 9, width: 27, length: 18, weight: weight_kg }  // ✅ DIMENSÕES CORRETAS
+        package: { height: 9, width: 27, length: 18, weight: weight_kg }
       };
 
       try {
@@ -309,7 +309,7 @@ app.post('/api/v1/deliveries/quote', async (req, res) => {
 
         return res.json({
           success: true,
-          options  // ✅ Retorna array direto
+          options
         });
 
       } catch (error) {
@@ -326,12 +326,19 @@ app.post('/api/v1/deliveries/quote', async (req, res) => {
       }
     }
 
-    res.status(400).json({
+    return res.status(400).json({
       success: false,
       error: 'type inválido'
     });
 
   } catch (error) {
+    console.error('Erro no quote:', error.message);
+    res.status(500).json({
+      success: false,
+      error: error.message
+    });
+  }
+});
 
 // ============================================================================
 // 💳 PAYMENTS - MERCADO PAGO
