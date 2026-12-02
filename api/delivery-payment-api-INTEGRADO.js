@@ -276,13 +276,13 @@ app.post('/api/v1/deliveries/quote', async (req, res) => {
         });
       }
 
-      // Chamar SuperFrete
+      // Chamar SuperFrete com TODAS as transportadoras
       const superfrete_payload = {
         from: { postal_code: CORREIOS_CEP_ORIGEM },
         to: { postal_code: cep_destino },
-        services: '1,2,17',
+        services: '1,2,17,3,31,33',  // ✅ ADICIONADO LOGGI E JADLOG
         options: { own_hand: false, receipt: false, insurance_value: 0, use_insurance_value: false },
-        package: { height: 10, width: 10, length: 10, weight: weight_kg }
+        package: { height: 9, width: 27, length: 18, weight: weight_kg }  // ✅ DIMENSÕES CORRETAS
       };
 
       try {
@@ -297,33 +297,31 @@ app.post('/api/v1/deliveries/quote', async (req, res) => {
           }
         );
 
-        const carriers = response.data.data || [];
-        const sedex = carriers.find(c => c.service_code === '04162') || carriers[0];
-        const price = sedex ? parseFloat(sedex.price) : 30;
+        // ✅ RETORNA TODAS AS OPÇÕES, NÃO SÓ UMA
+        const carriers = response.data || [];
+        
+        const options = carriers.map(c => ({
+          service_id: c.id,
+          service_name: c.name,
+          price: parseFloat(c.price),
+          estimated_days: c.delivery_time
+        }));
 
         return res.json({
           success: true,
-          data: {
-            type: 'correios',
-            service: sedex ? sedex.service_name : 'Sedex (estimado)',
-            price: price,
-            estimated_days: sedex ? sedex.estimated_days : 3,
-            final_total: (total_value || 0) + price
-          }
+          options  // ✅ Retorna array direto
         });
+
       } catch (error) {
         console.error('SuperFrete error:', error.message);
         
-        // Fallback
+        // Fallback com valores estimados
         return res.json({
           success: true,
-          data: {
-            type: 'correios',
-            service: 'Sedex (estimado)',
-            price: 30,
-            estimated_days: 3,
-            final_total: (total_value || 0) + 30
-          }
+          options: [
+            { service_id: 2, service_name: 'SEDEX (estimado)', price: 30, estimated_days: 1 },
+            { service_id: 1, service_name: 'PAC (estimado)', price: 15, estimated_days: 5 }
+          ]
         });
       }
     }
@@ -334,9 +332,6 @@ app.post('/api/v1/deliveries/quote', async (req, res) => {
     });
 
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
 
 // ============================================================================
 // 💳 PAYMENTS - MERCADO PAGO
