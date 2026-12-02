@@ -90,6 +90,7 @@ app.get('/api/v1/deliveries/neighborhoods/:id', (req, res) => {
 /**
  * POST /api/v1/deliveries/neighborhoods-by-cep
  * Busca bairro pelo CEP usando ViaCEP e retorna bairros disponíveis
+ * Schema esperado pelo Lovable: cidade, estado, bairro_viacep, logradouro, rua, bairros_disponiveis
  */
 app.post('/api/v1/deliveries/neighborhoods-by-cep', async (req, res) => {
   try {
@@ -125,36 +126,26 @@ app.post('/api/v1/deliveries/neighborhoods-by-cep', async (req, res) => {
 
       const { bairro, logradouro, localidade, uf } = response.data;
 
-      // Tenta encontrar um bairro similar na nossa lista
-      const matchedNeighborhood = NEIGHBORHOODS.find(n => 
-        n.name.toLowerCase().includes(bairro.toLowerCase()) ||
-        bairro.toLowerCase().includes(n.name.toLowerCase())
-      );
-
+      // Retorna com os nomes de campos que o Lovable espera
       res.json({
         success: true,
         data: {
-          cep: cleanCep,
-          rua: logradouro,
-          bairro: bairro,
           cidade: localidade,
           estado: uf,
-          neighborhood_match: matchedNeighborhood || null,
-          all_neighborhoods: NEIGHBORHOODS
+          bairro_viacep: bairro,
+          logradouro: logradouro,
+          rua: logradouro,
+          bairros_disponiveis: NEIGHBORHOODS
         }
       });
 
     } catch (viacepError) {
       console.error('ViaCEP error:', viacepError.message);
       
-      // Fallback: retorna lista de bairros
+      // Fallback: retorna lista de bairros vazia (Lovable vai pedir ao usuário para digitar)
       res.json({
-        success: true,
-        data: {
-          cep: cleanCep,
-          warning: 'Não foi possível consultar o CEP. Selecione o bairro na lista.',
-          all_neighborhoods: NEIGHBORHOODS
-        }
+        success: false,
+        error: 'Não foi possível consultar o CEP. Confira os números e tente novamente.'
       });
     }
 
