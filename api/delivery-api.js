@@ -88,6 +88,82 @@ app.get('/api/v1/deliveries/neighborhoods/:id', (req, res) => {
 });
 
 /**
+ * POST /api/v1/deliveries/neighborhoods-by-cep
+ * Busca bairro pelo CEP usando ViaCEP e retorna bairros disponíveis
+ */
+app.post('/api/v1/deliveries/neighborhoods-by-cep', async (req, res) => {
+  try {
+    const { cep } = req.body;
+
+    if (!cep) {
+      return res.status(400).json({
+        success: false,
+        error: 'CEP é obrigatório'
+      });
+    }
+
+    // Remove hífens do CEP
+    const cleanCep = cep.replace(/\D/g, '');
+
+    if (cleanCep.length !== 8) {
+      return res.status(400).json({
+        success: false,
+        error: 'CEP deve ter 8 dígitos'
+      });
+    }
+
+    try {
+      // Consulta ViaCEP
+      const response = await axios.get(`https://viacep.com.br/ws/${cleanCep}/json/`);
+      
+      if (response.data.erro) {
+        return res.status(404).json({
+          success: false,
+          error: 'CEP não encontrado'
+        });
+      }
+
+      const { bairro, logradouro, localidade, uf } = response.data;
+
+      // Tenta encontrar um bairro similar na nossa lista
+      const matchedNeighborhood = NEIGHBORHOODS.find(n => 
+        n.name.toLowerCase().includes(bairro.toLowerCase()) ||
+        bairro.toLowerCase().includes(n.name.toLowerCase())
+      );
+
+      res.json({
+        success: true,
+        data: {
+          cep: cleanCep,
+          rua: logradouro,
+          bairro: bairro,
+          cidade: localidade,
+          estado: uf,
+          neighborhood_match: matchedNeighborhood || null,
+          all_neighborhoods: NEIGHBORHOODS
+        }
+      });
+
+    } catch (viacepError) {
+      console.error('ViaCEP error:', viacepError.message);
+      
+      // Fallback: retorna lista de bairros
+      res.json({
+        success: true,
+        data: {
+          cep: cleanCep,
+          warning: 'Não foi possível consultar o CEP. Selecione o bairro na lista.',
+          all_neighborhoods: NEIGHBORHOODS
+        }
+      });
+    }
+
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/**
  * POST /api/v1/deliveries/calculate-motoboy
  * Calcula taxa de entrega por moto boy (local - Recife)
  */
@@ -154,7 +230,7 @@ app.post('/api/v1/deliveries/calculate-correios', async (req, res) => {
       // 17 = Mini Envios
       // 3 = Jadlog
       // 31 = Loggi
-      // 33 = J&T
+      // 33 = J&T      
       options: {
         own_hand: false,
         receipt: false,
@@ -581,6 +657,7 @@ app.listen(PORT, () => {
 
 Endpoints:
   🚚 GET  /api/v1/deliveries/neighborhoods
+  🚚 POST /api/v1/deliveries/neighborhoods-by-cep
   🚚 POST /api/v1/deliveries/quote
   💳 POST /api/v1/payments/create-preference
   💳 POST /api/v1/payments/webhook
