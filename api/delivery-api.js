@@ -148,7 +148,7 @@ app.post('/api/v1/deliveries/calculate-correios', async (req, res) => {
     const superfrete_payload = {
       from: { postal_code: CORREIOS_CEP_ORIGEM },
       to: { postal_code: cep_destino },
-      services: '1,2,17,3,31,33'
+      services: '1,2,17,3,31,33',
       // 1 = PAC
       // 2 = SEDEX  
       // 17 = Mini Envios
