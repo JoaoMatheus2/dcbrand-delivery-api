@@ -148,7 +148,13 @@ app.post('/api/v1/deliveries/calculate-correios', async (req, res) => {
     const superfrete_payload = {
       from: { postal_code: CORREIOS_CEP_ORIGEM },
       to: { postal_code: cep_destino },
-      services: '1,2,17', // 1=Sedex, 2=PAC, 17=E-Sedex
+      services: '1,2,17,3,31,33'
+      // 1 = PAC
+      // 2 = SEDEX  
+      // 17 = Mini Envios
+      // 3 = Jadlog
+      // 31 = Loggi
+      // 33 = J&T      
       options: {
         own_hand: false,
         receipt: false,
@@ -156,9 +162,9 @@ app.post('/api/v1/deliveries/calculate-correios', async (req, res) => {
         use_insurance_value: false
       },
       package: {
-        height: 10,
-        width: 10,
-        length: 10,
+        height: 9,
+        width: 27,
+        length: 18,
         weight: weight_kg
       }
     };
