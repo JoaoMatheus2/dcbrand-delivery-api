@@ -43,7 +43,7 @@ app.use(async (req, res, next) => {
 // ============================================
 
 app.use('/api/admin/auth', authRoutes);
-app.use('/api/admin/products', authenticate, require('./routes/products'));
+app.use('/api/admin/products', require('./routes/products'));
 // Rotas de Pedidos
 const orderRoutes = require('./routes/orders');
 // Aviso do Mercado Pago (SEM auth: o pagamento é conferido direto na API do Mercado Pago)
