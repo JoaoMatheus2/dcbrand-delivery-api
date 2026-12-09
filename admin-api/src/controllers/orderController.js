@@ -7,7 +7,20 @@ async function upsertPedidoDoSite(body, req) {
   const ref = body.externalReference || body.external_reference || body.order_id || body.orderId;
   if (!ref) throw new Error('Informe o id do pedido da loja (externalReference ou order_id) — o mesmo enviado ao Mercado Pago');
   if (!body.customer?.email || !body.customer?.name) throw new Error('customer.name e customer.email são obrigatórios');
-  if (!Array.isArray(body.items) || !body.items.length) throw new Error('items é obrigatório');
+
+  // 🔍 LOG detalhado para debug
+  console.log(`[upsertPedidoDoSite] Recebido pedido:`, {
+    ref,
+    customer: body.customer,
+    items_count: Array.isArray(body.items) ? body.items.length : 'NÃO É ARRAY',
+    items: body.items,
+    source: body.source
+  });
+
+  if (!Array.isArray(body.items) || !body.items.length) {
+    console.error(`[upsertPedidoDoSite] ERRO: items é obrigatório. Recebido:`, body.items);
+    throw new Error('items é obrigatório — o carrinho não pode estar vazio');
+  }
 
   const pk = body.shippingPackage || body.shipping_package;
   const dados = {
@@ -34,8 +47,10 @@ async function upsertPedidoDoSite(body, req) {
   let order = await Order.findOne({ externalReference: String(ref) });
   if (order) {
     // já existe (ex.: criado pelo aviso do Mercado Pago): completa os dados sem mexer no pagamento
+    console.log(`[upsertPedidoDoSite] Pedido ${ref} já existe. Atualizando...`);
     Object.assign(order, dados);
   } else {
+    console.log(`[upsertPedidoDoSite] Criando novo pedido ${ref}`);
     order = new Order({
       ...dados,
       orderId: String(ref),
@@ -49,18 +64,19 @@ async function upsertPedidoDoSite(body, req) {
     });
   }
   await order.save();
+  console.log(`[upsertPedidoDoSite] ✅ Pedido ${ref} salvo com sucesso. Items:`, order.items?.length || 0);
   return order;
 }
 
 class OrderController {
-  
+
   // 📊 Listar pedidos com filtros
   async listOrders(req, res) {
     try {
-      const { 
-        page = 1, 
-        limit = 20, 
-        status, 
+      const {
+        page = 1,
+        limit = 20,
+        status,
         paymentStatus,
         searchEmail,
         searchName,
@@ -73,10 +89,10 @@ class OrderController {
 
       if (status) filter.status = status;
       if (paymentStatus) filter.paymentStatus = paymentStatus;
-      
+
       if (searchEmail) filter['customer.email'] = { $regex: searchEmail, $options: 'i' };
       if (searchName) filter['customer.name'] = { $regex: searchName, $options: 'i' };
-      
+
       if (fromDate || toDate) {
         filter.createdAt = {};
         if (fromDate) filter.createdAt.$gte = new Date(fromDate);
@@ -84,7 +100,7 @@ class OrderController {
       }
 
       const skip = (page - 1) * limit;
-      
+
       const orders = await Order.find(filter)
         .sort(sortBy)
         .skip(skip)
@@ -112,9 +128,9 @@ class OrderController {
     try {
       const { id } = req.params;
       const order = await Order.findById(id).populate('items.productId');
-      
+
       if (!order) return res.status(404).json({ error: 'Pedido não encontrado' });
-      
+
       res.json(order);
     } catch (error) {
       res.status(500).json({ error: error.message });
@@ -276,7 +292,7 @@ class OrderController {
   async getDashboardStats(req, res) {
     try {
       const { fromDate, toDate } = req.query;
-      
+
       const dateFilter = {};
       if (fromDate || toDate) {
         dateFilter.createdAt = {};
@@ -286,7 +302,7 @@ class OrderController {
 
       // Total de vendas
       const totalOrders = await Order.countDocuments(dateFilter);
-      
+
       // Revenue
       const revenueData = await Order.aggregate([
         { $match: { ...dateFilter, status: { $ne: 'cancelled' } } },
@@ -346,10 +362,10 @@ class OrderController {
 
       const order = await Order.findByIdAndUpdate(
         id,
-        { 
-          status: 'cancelled', 
+        {
+          status: 'cancelled',
           cancelledAt: new Date(),
-          adminNotes: reason 
+          adminNotes: reason
         },
         { new: true }
       );
@@ -360,6 +376,69 @@ class OrderController {
       res.json({ message: 'Pedido cancelado', order });
     } catch (error) {
       res.status(500).json({ error: error.message });
+    }
+  }
+
+  // 🔍 NOVO: Listar pedidos por email (SEM AUTH - para o Lovable recuperar pedidos)
+  async listOrdersByEmail(req, res) {
+    try {
+      const email = String(req.query.email || '').trim().toLowerCase();
+      if (!email) {
+        return res.status(400).json({ success: false, error: 'Informe o e-mail do cliente (?email=)' });
+      }
+
+      console.log(`[listOrdersByEmail] Buscando pedidos do e-mail: ${email}`);
+
+      const orders = await Order.find({ 'customer.email': { $regex: `^${email}$`, $options: 'i' } })
+        .sort({ createdAt: -1 })
+        .select('externalReference orderId customer status paymentStatus items total createdAt')
+        .lean();
+
+      res.json({ success: true, count: orders.length, orders });
+    } catch (error) {
+      console.error('[listOrdersByEmail] Erro:', error);
+      res.status(500).json({ success: false, error: error.message });
+    }
+  }
+
+  // ✏️ NOVO: Atualizar items de um pedido (SEM AUTH - para o Lovable corrigir pedidos sem items)
+  async updateOrderItems(req, res) {
+    try {
+      const { orderId } = req.params;
+      const { items } = req.body;
+
+      if (!items || !Array.isArray(items) || !items.length) {
+        return res.status(400).json({
+          success: false,
+          error: 'items é obrigatório e não pode estar vazio'
+        });
+      }
+
+      console.log(`[updateOrderItems] Atualizando items do pedido ${orderId}:`, items.length);
+
+      const order = await Order.findOne({ $or: [
+        { externalReference: String(orderId) },
+        { _id: orderId }
+      ]});
+
+      if (!order) {
+        return res.status(404).json({ success: false, error: 'Pedido não encontrado' });
+      }
+
+      order.items = items;
+      await order.save();
+
+      console.log(`[updateOrderItems] ✅ Pedido ${orderId} atualizado com ${items.length} items`);
+
+      res.json({
+        success: true,
+        message: `Pedido atualizado com ${items.length} items`,
+        order_id: order.externalReference,
+        items_count: order.items.length
+      });
+    } catch (error) {
+      console.error('[updateOrderItems] Erro:', error);
+      res.status(500).json({ success: false, error: error.message });
     }
   }
 }

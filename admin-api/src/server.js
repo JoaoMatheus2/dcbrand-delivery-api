@@ -1,229 +1,448 @@
-const express = require('express');
-const cors = require('cors');
-require('dotenv').config();
-const connectDB = require('./config/database');
-const authRoutes = require('./routes/auth');
-const authenticate = require('./middleware/authenticate');
-require('./jobs/scheduledTasks');
+const Order = require('../models/Order');
+const Product = require('../models/Product');
+const { normalizarEndereco, criarEnvio } = require('../services/superFrete');
 
-const app = express();
+// Cria ou completa o pedido enviado pelo site (chave = id do pedido da loja)
+async function upsertPedidoDoSite(body, req) {
+  const ref = body.externalReference || body.external_reference || body.order_id || body.orderId;
+  if (!ref) throw new Error('Informe o id do pedido da loja (externalReference ou order_id) — o mesmo enviado ao Mercado Pago');
+  if (!body.customer?.email || !body.customer?.name) throw new Error('customer.name e customer.email são obrigatórios');
 
-app.use((req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-  if (req.method === 'OPTIONS') return res.sendStatus(200);
-  next();
-});
-
-// Middleware
-// app.use(cors({
-//   origin: process.env.CORS_ORIGIN?.split(',') || '*'
-// }));
-// guarda o corpo bruto: a assinatura do aviso da SuperFrete é calculada sobre ele
-app.use(express.json({ limit: '50mb', verify: (req, res, buf) => { req.rawBody = buf; } }));
-
-// Conectar banco (sem derrubar a função se falhar)
-connectDB().catch(() => {});
-
-// Rotas que usam o banco esperam a conexão; se o banco estiver fora, responde 503 com o motivo
-const SEM_BANCO = ['/', '/health', '/api/admin/auth/login'];
-app.use(async (req, res, next) => {
-  if (SEM_BANCO.includes(req.path)) return next();
-  try {
-    await connectDB();
-    next();
-  } catch (e) {
-    res.status(503).json({ error: 'Banco de dados indisponível', detalhe: e.message });
-  }
-});
-
-// ============================================
-// ROUTES
-// ============================================
-
-app.use('/api/admin/auth', authRoutes);
-app.use('/api/admin/products', require('./routes/products'));
-// Rotas de Pedidos
-const orderRoutes = require('./routes/orders');
-// Aviso do Mercado Pago (SEM auth: o pagamento é conferido direto na API do Mercado Pago)
-app.post('/api/admin/orders/webhook', (req, res) => {
-  require('./webhook/mercadoPagoWebhook')(req, res);
-});
-
-// Aviso da SuperFrete (SEM auth: conferido pela assinatura X-ME-Signature)
-app.post('/api/superfrete/webhook', (req, res) => {
-  require('./webhook/superFreteWebhook')(req, res);
-});
-
-// "Meus pedidos" do site (SEM auth): status, rastreio e etapas da entrega.
-// Precisa do id do pedido (UUID gerado pelo site) + e-mail do cliente; os dois têm que bater.
-app.get('/api/store/orders/:ref', async (req, res) => {
-  try {
-    const Order = require('./models/Order');
-    const { pedidoParaCliente } = require('./services/superFrete');
-    const email = String(req.query.email || '').trim().toLowerCase();
-    if (!email) return res.status(400).json({ success: false, error: 'Informe o e-mail do cliente (?email=)' });
-    const order = await Order.findOne({ externalReference: String(req.params.ref) });
-    if (!order || String(order.customer?.email || '').trim().toLowerCase() !== email) {
-      return res.status(404).json({ success: false, error: 'Pedido não encontrado' });
-    }
-    res.json({ success: true, data: pedidoParaCliente(order) });
-  } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
-// Envio do pedido pelo site no momento da compra (SEM auth). Só cria/atualiza pedido
-// "aguardando pagamento"; nunca aprova — quem aprova é o aviso do Mercado Pago.
-app.post('/api/store/orders', async (req, res) => {
-  try {
-    const orderController = require('./controllers/orderController');
-    const order = await orderController.upsertPedidoDoSite({ ...req.body, source: 'website' }, req);
-    res.status(201).json({ success: true, order_id: order.externalReference, status: order.status,
-                           paymentStatus: order.paymentStatus });
-  } catch (error) {
-    res.status(400).json({ success: false, error: error.message });
-  }
-});
-
-app.use('/api/admin/orders', authenticate, orderRoutes); // COM AUTH
-
-// ============================================
-// HEALTH CHECK
-// ============================================
-
-app.get('/health', async (req, res) => {
-  let banco = 'conectado';
-  try { await connectDB(); } catch (e) { banco = `erro: ${e.message}`; }
-  const tem = k => Boolean((process.env[k] || '').trim());
-  res.json({
-    status: 'ok',
-    server: 'admin-api',
-    banco,
-    config: {
-      JWT_SECRET: tem('JWT_SECRET'),
-      MERCADO_PAGO_ACCESS_TOKEN: tem('MERCADO_PAGO_ACCESS_TOKEN'),
-      SUPERFRETE_API_KEY: tem('SUPERFRETE_API_KEY'),
-      SUPERFRETE_REMETENTE_NOME: tem('SUPERFRETE_REMETENTE_NOME')
-    },
-    deploy: process.env.VERCEL_GIT_COMMIT_SHA ? process.env.VERCEL_GIT_COMMIT_SHA.slice(0, 7) : null,
-    timestamp: new Date().toISOString()
+  // 🔍 LOG detalhado para debug
+  console.log(`[upsertPedidoDoSite] Recebido pedido:`, {
+    ref,
+    customer: body.customer,
+    items_count: Array.isArray(body.items) ? body.items.length : 'NÃO É ARRAY',
+    items: body.items,
+    source: body.source
   });
-});
 
-app.get('/', (req, res) => {
-  res.json({ 
-    message: 'DC Brand Admin API',
-    version: '1.0.0',
-    status: 'running'
-  });
-});
+  if (!Array.isArray(body.items) || !body.items.length) {
+    console.error(`[upsertPedidoDoSite] ERRO: items é obrigatório. Recebido:`, body.items);
+    throw new Error('items é obrigatório — o carrinho não pode estar vazio');
+  }
 
-// ============================================
-// PRODUTOS PÚBLICOS (sem auth - pra Lovable)
-// ============================================
+  const pk = body.shippingPackage || body.shipping_package;
+  const dados = {
+    customer: body.customer,
+    items: body.items,
+    shippingAddress: normalizarEndereco(body.shippingAddress || body.shipping_address),
+    subtotal: Number(body.subtotal || 0),
+    shipping: Number(body.shipping ?? body.delivery_fee ?? 0),
+    discount: Number(body.discount || 0),
+    total: Number(body.total || 0),
+    shipping_method: body.shippingMethod || body.shipping_method || body.delivery_method || 'moto_boy',
+    shipping_service_id: Number(body.shippingServiceId || body.shipping_service_id) || undefined,
+    shipping_service_name: body.shippingServiceName || body.shipping_service_name || undefined,
+    shipping_package: pk && (pk.weight || pk.height) ? {
+      height: Number(pk.height) || undefined, width: Number(pk.width) || undefined,
+      length: Number(pk.length) || undefined, weight: Number(pk.weight) || undefined
+    } : undefined,
+    notes: body.notes,
+    source: body.source || 'website'
+  };
+  // não apaga o que o aviso do Mercado Pago já gravou com campos que o site não mandou
+  Object.keys(dados).forEach(k => dados[k] === undefined && delete dados[k]);
 
-app.get('/api/products', async (req, res) => {
-  try {
-    const Product = require('./models/Product');
-    const page = req.query.page || 1;
-    const limit = req.query.limit || 100;
-    
-    const products = await Product.find({ active: true })
-      .limit(limit * 1)
-      .skip((page - 1) * limit);
-    
-    res.json({
-      success: true,
-      total: products.length,
-      page,
-      products
+  let order = await Order.findOne({ externalReference: String(ref) });
+  if (order) {
+    // já existe (ex.: criado pelo aviso do Mercado Pago): completa os dados sem mexer no pagamento
+    console.log(`[upsertPedidoDoSite] Pedido ${ref} já existe. Atualizando...`);
+    Object.assign(order, dados);
+  } else {
+    console.log(`[upsertPedidoDoSite] Criando novo pedido ${ref}`);
+    order = new Order({
+      ...dados,
+      orderId: String(ref),
+      externalReference: String(ref),
+      status: 'pending',
+      paymentStatus: 'pending',
+      payment: { method: body.payment?.method, installments: body.payment?.installments || 1,
+                 mpPreferenceId: body.payment?.mpPreferenceId || body.preference_id },
+      ipAddress: req?.ip,
+      userAgent: req?.headers?.['user-agent']
     });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
   }
-});
+  await order.save();
+  console.log(`[upsertPedidoDoSite] ✅ Pedido ${ref} salvo com sucesso. Items:`, order.items?.length || 0);
+  return order;
+}
 
-// ============================================
-// FOTOS PÚBLICAS (redirect pra Vercel Blob)
-// ============================================
+class OrderController {
 
-app.get('/api/public/photos', async (req, res) => {
-  try {
-    const { key } = req.query;
-    
-    if (!key) {
-      return res.status(400).json({ error: 'key é obrigatório' });
+  // 📊 Listar pedidos com filtros
+  async listOrders(req, res) {
+    try {
+      const {
+        page = 1,
+        limit = 20,
+        status,
+        paymentStatus,
+        searchEmail,
+        searchName,
+        sortBy = '-createdAt',
+        fromDate,
+        toDate
+      } = req.query;
+
+      const filter = {};
+
+      if (status) filter.status = status;
+      if (paymentStatus) filter.paymentStatus = paymentStatus;
+
+      if (searchEmail) filter['customer.email'] = { $regex: searchEmail, $options: 'i' };
+      if (searchName) filter['customer.name'] = { $regex: searchName, $options: 'i' };
+
+      if (fromDate || toDate) {
+        filter.createdAt = {};
+        if (fromDate) filter.createdAt.$gte = new Date(fromDate);
+        if (toDate) filter.createdAt.$lte = new Date(toDate);
+      }
+
+      const skip = (page - 1) * limit;
+
+      const orders = await Order.find(filter)
+        .sort(sortBy)
+        .skip(skip)
+        .limit(parseInt(limit))
+        .lean();
+
+      const total = await Order.countDocuments(filter);
+
+      res.json({
+        orders,
+        pagination: {
+          page: parseInt(page),
+          limit: parseInt(limit),
+          total,
+          pages: Math.ceil(total / limit)
+        }
+      });
+    } catch (error) {
+      res.status(500).json({ error: error.message });
     }
-    
-    const Product = require('./models/Product');
-    
-    // Procura em todos os produtos
-    const products = await Product.find({});
-    
-    for (let product of products) {
-      for (let image of product.images) {
-        if (image.url.includes(key)) {
-          // Se é Vercel Blob direto, redireciona
-          if (image.url.startsWith('https://')) {
-            return res.redirect(image.url);
+  }
+
+  // 📋 Obter detalhes do pedido
+  async getOrder(req, res) {
+    try {
+      const { id } = req.params;
+      const order = await Order.findById(id).populate('items.productId');
+
+      if (!order) return res.status(404).json({ error: 'Pedido não encontrado' });
+
+      res.json(order);
+    } catch (error) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+
+  // ✏️ Atualizar status do pedido
+  async updateOrderStatus(req, res) {
+    try {
+      const { id } = req.params;
+      const { status, adminNotes } = req.body;
+
+      const order = await Order.findByIdAndUpdate(
+        id,
+        { status, adminNotes, ...(status === 'cancelled' && { cancelledAt: new Date() }) },
+        { new: true }
+      );
+
+      res.json({ message: 'Pedido atualizado', order });
+    } catch (error) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+
+  // 💾 Criar/atualizar pedido vindo do site (ou manual).
+  // Usa o id do pedido da loja (externalReference / order_id) como chave: mandar o mesmo
+  // pedido de novo atualiza em vez de duplicar. Status de pagamento NÃO é aceito daqui —
+  // só o aviso do Mercado Pago aprova um pedido.
+  async createOrder(req, res) {
+    try {
+      const order = await upsertPedidoDoSite(req.body, req);
+      res.status(201).json({ message: 'Pedido registrado', order });
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  }
+
+  // 🔄 Busca no Mercado Pago os pagamentos dos últimos dias e registra os que faltam
+  async syncMercadoPago(req, res) {
+    try {
+      const dias = Math.min(Number(req.query.dias || req.body?.dias || 7), 90);
+      const { sincronizar } = require('../services/mercadoPagoPedidos');
+      const { info, resultados } = await sincronizar(dias);
+      res.json({ dias, ...info, processados: resultados.length, resultados });
+    } catch (error) {
+      res.status(500).json({ error: error.response?.data?.message || error.message });
+    }
+  }
+
+  // 📦 Cria (ou tenta de novo) a etiqueta na SuperFrete para um pedido pago.
+  // Body opcional para completar o que faltar: { shippingAddress, shipping_service_id, shipping_package, cpf, pagar }
+  async criarEnvioSuperFrete(req, res) {
+    try {
+      const order = await Order.findById(req.params.id);
+      if (!order) return res.status(404).json({ error: 'Pedido não encontrado' });
+      if (order.paymentStatus !== 'approved') {
+        return res.status(400).json({ error: 'O pagamento deste pedido não está aprovado' });
+      }
+      const b = req.body || {};
+      const end = normalizarEndereco(b.shippingAddress || b.shipping_address);
+      if (end) order.shippingAddress = { ...(order.shippingAddress?.toObject?.() || order.shippingAddress || {}), ...end };
+      if (b.shipping_service_id || b.shippingServiceId) order.shipping_service_id = Number(b.shipping_service_id || b.shippingServiceId);
+      const pk = b.shipping_package || b.shippingPackage;
+      if (pk) order.shipping_package = pk;
+      order.customer = order.customer || {};
+      if (b.cpf) order.customer.cpf = String(b.cpf);
+      if (b.name) order.customer.name = String(b.name).trim();
+      if (b.email) order.customer.email = String(b.email).trim();
+      if (b.phone) order.customer.phone = String(b.phone);
+
+      try {
+        const envio = await criarEnvio(order, { pagar: b.pagar });
+        await order.save();
+        res.json({ message: envio.jaExistia ? 'Etiqueta já existia' : 'Etiqueta criada na SuperFrete', envio, order });
+      } catch (e) {
+        order.shipping_error = e.message;
+        await order.save();
+        res.status(400).json({ error: e.message });
+      }
+    } catch (error) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+
+  // 🛠️ Corrige dados de um pedido (ex.: pedido criado pelo aviso do Mercado Pago sem produto vinculado).
+  // Não mexe em pagamento nem estoque.
+  async corrigirPedido(req, res) {
+    try {
+      const order = await Order.findById(req.params.id);
+      if (!order) return res.status(404).json({ error: 'Pedido não encontrado' });
+      const b = req.body || {};
+
+      if (Array.isArray(b.items)) {
+        b.items.forEach((novo, i) => {
+          const item = order.items[i];
+          if (!item || !novo) return;
+          for (const k of ['productId', 'variantId', 'productName', 'variantName', 'image']) {
+            if (novo[k] !== undefined) item[k] = novo[k];
           }
-          // Se é old format, retorna a URL do Vercel Blob (se existir)
-          return res.status(404).json({ error: 'Imagem antiga - faça reupload' });
+        });
+      }
+      for (const k of ['shipping_method', 'shipping_service_name', 'shipping_tracking', 'shipping_status', 'adminNotes', 'notes']) {
+        if (b[k] !== undefined) order[k] = b[k];
+      }
+      if (b.shipping_service_id !== undefined) order.shipping_service_id = Number(b.shipping_service_id) || undefined;
+      if (b.shipping !== undefined) order.shipping = Number(b.shipping) || 0;
+
+      await order.save();
+      res.json({ message: 'Pedido atualizado', order });
+    } catch (error) {
+      res.status(400).json({ error: error.message });
+    }
+  }
+
+  // 🔄 Atualiza o status das etiquetas consultando a SuperFrete (conciliação; cobre avisos perdidos)
+  async syncSuperFrete(req, res) {
+    try {
+      const { consultarEnvio, aplicarStatusEnvio } = require('../services/superFrete');
+      const pedidos = await Order.find({
+        shipping_id: { $exists: true, $ne: null },
+        shipping_status: { $nin: ['delivered', 'cancelled'] }
+      }).limit(200);
+      const resultados = [];
+      for (const order of pedidos) {
+        try {
+          const info = await consultarEnvio(order.shipping_id);
+          const antes = order.shipping_status;
+          aplicarStatusEnvio(order, info);
+          await order.save();
+          resultados.push({ pedido: order.externalReference, etiqueta: order.shipping_id, antes,
+                            agora: order.shipping_status, rastreio: order.shipping_tracking || null });
+        } catch (e) {
+          resultados.push({ pedido: order.externalReference, etiqueta: order.shipping_id,
+                            erro: e.response?.data?.message || e.message });
         }
       }
+      res.json({ verificados: resultados.length, resultados });
+    } catch (error) {
+      res.status(500).json({ error: error.message });
     }
-    
-    res.status(404).json({ error: 'Imagem não encontrada' });
-  } catch (error) {
-    console.error('Erro ao buscar foto:', error);
-    res.status(500).json({ error: error.message });
   }
-});
 
-// ============================================
-// 404 HANDLER
-// ============================================
+  // 🔔 Cadastra na SuperFrete o aviso de mudanças das etiquetas (fazer uma vez)
+  async configurarWebhookSuperFrete(req, res) {
+    try {
+      const { criarWebhookApp } = require('../services/superFrete');
+      const url = req.body?.url || `https://${req.headers.host}/api/superfrete/webhook`;
+      const app = await criarWebhookApp(url);
+      res.json({
+        message: 'Aviso cadastrado. Copie o secret_token para SUPERFRETE_WEBHOOK_SECRET no Vercel e faça Redeploy (ele só aparece agora).',
+        id: app.id, url: app.url, events: app.events, secret_token: app.secret_token
+      });
+    } catch (error) {
+      res.status(error.response?.status || 500).json({ error: error.response?.data || error.message });
+    }
+  }
 
-app.get('*', (req, res) => {
-  res.status(404).json({ 
-    error: 'Rota não encontrada',
-    path: req.path 
-  });
-});
+  // 📊 Dashboard - Estatísticas
+  async getDashboardStats(req, res) {
+    try {
+      const { fromDate, toDate } = req.query;
 
-// ============================================
-// ERROR HANDLER
-// ============================================
+      const dateFilter = {};
+      if (fromDate || toDate) {
+        dateFilter.createdAt = {};
+        if (fromDate) dateFilter.createdAt.$gte = new Date(fromDate);
+        if (toDate) dateFilter.createdAt.$lte = new Date(toDate);
+      }
 
-app.use((err, req, res, next) => {
-  console.error('Erro não capturado:', err);
-  res.status(500).json({
-    error: 'Erro interno do servidor',
-    message: process.env.NODE_ENV === 'development' ? err.message : 'Erro'
-  });
-});
+      // Total de vendas
+      const totalOrders = await Order.countDocuments(dateFilter);
 
+      // Revenue
+      const revenueData = await Order.aggregate([
+        { $match: { ...dateFilter, status: { $ne: 'cancelled' } } },
+        { $group: { _id: null, total: { $sum: '$total' } } }
+      ]);
 
+      const revenue = revenueData[0]?.total || 0;
 
-// ============================================
-// START SERVER
-// ============================================
+      // Pedidos por status
+      const ordersByStatus = await Order.aggregate([
+        { $match: dateFilter },
+        { $group: { _id: '$status', count: { $sum: 1 } } }
+      ]);
 
-const PORT = process.env.PORT || 3001;
-app.listen(PORT, () => {
-  console.log(`\n🚀 DC Brand Admin API rodando na porta ${PORT}`);
-  console.log(`Ambiente: ${process.env.NODE_ENV || 'development'}`);
-  console.log(`Endpoints:`);
-  console.log(`   GET  /health`);
-  console.log(`   GET  /api/admin/products`);
-  console.log(`   POST /api/admin/products`);
-  console.log(`   GET  /api/admin/products/:id`);
-  console.log(`   PUT  /api/admin/products/:id`);
-  console.log(`   DELETE /api/admin/products/:id`);
-  console.log(`   POST /api/admin/products/:id/variants`);
-  console.log(`   PUT  /api/admin/products/:id/variants/:variantId/stock\n`);
-});
+      // Pagamentos por método
+      const paymentMethods = await Order.aggregate([
+        { $match: dateFilter },
+        { $group: { _id: '$payment.method', count: { $sum: 1 } } }
+      ]);
 
-module.exports = app;
+      // Últimos 7 dias
+      const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+      const dailySales = await Order.aggregate([
+        {
+          $match: {
+            createdAt: { $gte: sevenDaysAgo },
+            status: { $ne: 'cancelled' }
+          }
+        },
+        {
+          $group: {
+            _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } },
+            count: { $sum: 1 },
+            revenue: { $sum: '$total' }
+          }
+        },
+        { $sort: { _id: 1 } }
+      ]);
+
+      res.json({
+        totalOrders,
+        revenue,
+        ordersByStatus,
+        paymentMethods,
+        dailySales
+      });
+    } catch (error) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+
+  // 🔄 Cancelar pedido
+  async cancelOrder(req, res) {
+    try {
+      const { id } = req.params;
+      const { reason } = req.body;
+
+      const order = await Order.findByIdAndUpdate(
+        id,
+        {
+          status: 'cancelled',
+          cancelledAt: new Date(),
+          adminNotes: reason
+        },
+        { new: true }
+      );
+
+      // TODO: Reembolsar no Mercado Pago
+      // TODO: Devolver estoque
+
+      res.json({ message: 'Pedido cancelado', order });
+    } catch (error) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+
+  // 🔍 NOVO: Listar pedidos por email (SEM AUTH - para o Lovable recuperar pedidos)
+  async listOrdersByEmail(req, res) {
+    try {
+      const email = String(req.query.email || '').trim().toLowerCase();
+      if (!email) {
+        return res.status(400).json({ success: false, error: 'Informe o e-mail do cliente (?email=)' });
+      }
+
+      console.log(`[listOrdersByEmail] Buscando pedidos do e-mail: ${email}`);
+
+      const orders = await Order.find({ 'customer.email': { $regex: `^${email}$`, $options: 'i' } })
+        .sort({ createdAt: -1 })
+        .select('externalReference orderId customer status paymentStatus items total createdAt')
+        .lean();
+
+      res.json({ success: true, count: orders.length, orders });
+    } catch (error) {
+      console.error('[listOrdersByEmail] Erro:', error);
+      res.status(500).json({ success: false, error: error.message });
+    }
+  }
+
+  // ✏️ NOVO: Atualizar items de um pedido (SEM AUTH - para o Lovable corrigir pedidos sem items)
+  async updateOrderItems(req, res) {
+    try {
+      const { orderId } = req.params;
+      const { items } = req.body;
+
+      if (!items || !Array.isArray(items) || !items.length) {
+        return res.status(400).json({
+          success: false,
+          error: 'items é obrigatório e não pode estar vazio'
+        });
+      }
+
+      console.log(`[updateOrderItems] Atualizando items do pedido ${orderId}:`, items.length);
+
+      const order = await Order.findOne({ $or: [
+        { externalReference: String(orderId) },
+        { _id: orderId }
+      ]});
+
+      if (!order) {
+        return res.status(404).json({ success: false, error: 'Pedido não encontrado' });
+      }
+
+      order.items = items;
+      await order.save();
+
+      console.log(`[updateOrderItems] ✅ Pedido ${orderId} atualizado com ${items.length} items`);
+
+      res.json({
+        success: true,
+        message: `Pedido atualizado com ${items.length} items`,
+        order_id: order.externalReference,
+        items_count: order.items.length
+      });
+    } catch (error) {
+      console.error('[updateOrderItems] Erro:', error);
+      res.status(500).json({ success: false, error: error.message });
+    }
+  }
+}
+
+const controller = new OrderController();
+controller.upsertPedidoDoSite = upsertPedidoDoSite;
+module.exports = controller;
