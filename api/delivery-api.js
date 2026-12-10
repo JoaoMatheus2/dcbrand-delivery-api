@@ -384,7 +384,15 @@ app.post('/api/v1/payments/create-preference', async (req, res) => {
             : { area_code: '81', number: tel || '000000000' };
         })(),
         ...(String(customer_cpf || '').replace(/\D/g, '').length === 11
-          ? { identification: { type: 'CPF', number: String(customer_cpf).replace(/\D/g, '') } } : {})
+          ? { identification: { type: 'CPF', number: String(customer_cpf).replace(/\D/g, '') } } : {}),
+        // ✅ CORRIGIDO: Adiciona endereço de cobrança para validação do MP
+        ...(shipping_address ? {
+          address: {
+            zip_code: (shipping_address.postalCode || shipping_address.zipCode || '').replace(/\D/g, ''),
+            street_name: shipping_address.street || '',
+            street_number: shipping_address.number || ''
+          }
+        } : {})
       },
       back_urls: {
         success: `${FRONTEND_URL}/checkout/success`,
