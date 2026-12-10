@@ -46,10 +46,10 @@ async function upsertPedidoDoSite(body, req) {
 
   let order = await Order.findOne({ externalReference: String(ref) });
   if (order) {
-    // já existe (ex.: criado pelo aviso do Mercado Pago): completa os dados sem mexer no pagamento
     console.log(`[upsertPedidoDoSite] Pedido ${ref} já existe. Atualizando...`);
     Object.assign(order, dados);
-  } else {
+    if (dados.items) order.items = dados.items;  // ✅ FORÇA UPDATE dos items
+} else {
     console.log(`[upsertPedidoDoSite] Criando novo pedido ${ref}`);
     order = new Order({
       ...dados,
