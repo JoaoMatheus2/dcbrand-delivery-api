@@ -1,11 +1,7 @@
 const mongoose = require('mongoose');
 
 const orderItemSchema = new mongoose.Schema({
-  productId: {
-    type: mongoose.Schema.Types.ObjectId,
-    ref: 'Product'
-    // não obrigatório: pedido criado pelo aviso do Mercado Pago pode não ter o id do produto
-  },
+  productId: String,  // ✅ CORRIGIDO: Aceita string (SKU/ID do Lovable)
   productName: String,
   variantId: String,
   variantName: String,
@@ -20,7 +16,7 @@ const orderSchema = new mongoose.Schema({
   // Identificação
   orderId: { type: String, unique: true, required: true }, // ID do Mercado Pago
   externalReference: String, // ID único nosso
-  
+
   // Status
   status: {
     type: String,
@@ -36,7 +32,7 @@ const orderSchema = new mongoose.Schema({
   mpStatusDetail: String,
   stockDecremented: { type: Boolean, default: false }, // estoque já baixado (evita baixar 2x)
   emailsSent: { type: Boolean, default: false },
-  
+
   // Cliente
   customer: {
     name: { type: String, required: true },
@@ -45,7 +41,7 @@ const orderSchema = new mongoose.Schema({
     cpf: String,
     document: String // número do documento
   },
-  
+
   // Endereço de Entrega
   shippingAddress: {
     street: String,
@@ -57,16 +53,16 @@ const orderSchema = new mongoose.Schema({
     zipCode: String,
     country: { type: String, default: 'BR' }
   },
-  
+
   // Itens
   items: [orderItemSchema],
-  
+
   // Valores
   subtotal: { type: Number, required: true },
   shipping: { type: Number, default: 0 },
   discount: { type: Number, default: 0 },
   total: { type: Number, required: true },
-  
+
   // Frete
   shipping_method: { type: String, default: 'moto_boy' }, // moto_boy | superfrete | pickup | ...
   shipping_service_id: Number,   // serviço escolhido na cotação: 1 PAC, 2 SEDEX, 17 Mini Envios
@@ -86,7 +82,7 @@ const orderSchema = new mongoose.Schema({
   shipping_events: [{            // histórico do envio (mostrado ao cliente em "Meus pedidos")
     _id: false, at: Date, tipo: String, descricao: String
   }],
-  
+
   // Pagamento
   payment: {
     method: { type: String, enum: ['credit_card', 'debit_card', 'pix', 'boleto'] },
@@ -94,18 +90,18 @@ const orderSchema = new mongoose.Schema({
     mpPaymentId: String, // ID do Mercado Pago
     mpPreferenceId: String // Preference ID da transação
   },
-  
+
   // Timeline
   createdAt: { type: Date, default: Date.now },
   approvedAt: Date,
   shippedAt: Date,
   deliveredAt: Date,
   cancelledAt: Date,
-  
+
   // Notas
   notes: String,
   adminNotes: String,
-  
+
   // Metadata
   source: { type: String, default: 'website' }, // website | app | manual
   ipAddress: String,
