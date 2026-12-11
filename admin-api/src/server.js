@@ -107,6 +107,18 @@ app.put('/api/store/orders/:orderId/items', async (req, res) => {
   }
 });
 
+// ✅ NOVO: POST /api/admin/orders SEM auth (para o Lovable criar pedidos)
+app.post('/api/admin/orders', async (req, res) => {
+  try {
+    const orderController = require('./controllers/orderController');
+    const order = await orderController.upsertPedidoDoSite({ ...req.body, source: 'website' }, req);
+    res.status(201).json({ success: true, order_id: order.externalReference, status: order.status,
+                           paymentStatus: order.paymentStatus });
+  } catch (error) {
+    res.status(400).json({ success: false, error: error.message });
+  }
+});
+
 app.use('/api/admin/orders', authenticate, orderRoutes); // COM AUTH
 
 // ============================================
