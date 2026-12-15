@@ -1,6 +1,23 @@
 const Product = require('../models/Product');
 
 // ==========================================
+// Helper: Adicionar campo 'image' para Lovable
+// ==========================================
+function adicionarImagePrincipal(produto) {
+  if (produto && Array.isArray(produto.images) && produto.images.length > 0) {
+    produto.image = produto.images[0].url; // ← Primeira imagem
+  } else {
+    produto.image = null;
+  }
+  return produto;
+}
+
+// Para arrays de produtos
+function adicionarImagePrincipalEmLista(produtos) {
+  return produtos.map(p => adicionarImagePrincipal(p));
+}
+
+// ==========================================
 // Helpers de imagem/variação
 // ==========================================
 // Aceita imagens como string (URL) ou objeto {url, alt, isMain}; descarta vazias.
@@ -39,14 +56,14 @@ function normalizarVariacoes(variacoes, produto) {
 exports.listProducts = async (req, res) => {
   try {
     const { page = 1, limit = 10, search, category, hasPromotion, isOutOfStock } = req.query;
-    
+
     let filter = {};
-    
+
     // Filtro por categoria
     if (category) {
       filter.category = category;
     }
-    
+
     // Filtro por busca (nome, sku)
     if (search) {
       filter.$or = [
@@ -54,31 +71,34 @@ exports.listProducts = async (req, res) => {
         { sku: { $regex: search, $options: 'i' } }
       ];
     }
-    
+
     // Filtro por promoção ativa
     if (hasPromotion === 'true') {
       filter['promotion.isActive'] = true;
     }
-    
+
     // Filtro por fora de estoque
     if (isOutOfStock === 'true') {
       filter['variants.stock'] = { $lte: 0 };
     }
-    
+
     const skip = (page - 1) * limit;
-    
+
     const products = await Product
       .find(filter)
       .lean()  // ← aqui
       .skip(skip)
       .limit(parseInt(limit))
       .sort({ createdAt: -1 });
-    
+
     const total = await Product.countDocuments(filter);
-    
+
+    // ✅ ADICIONA campo 'image' para Lovable
+    const productsComImage = adicionarImagePrincipalEmLista(products);
+
     res.json({
       success: true,
-      products,
+      products: productsComImage,
       pagination: {
         total,
         page: parseInt(page),
@@ -123,6 +143,9 @@ exports.createProduct = async (req, res) => {
     const product = new Product(productData);
     await product.save();
 
+    // ✅ ADICIONA campo 'image' para Lovable
+    adicionarImagePrincipal(product);
+
     res.status(201).json({
       success: true,
       product
@@ -141,11 +164,14 @@ exports.createProduct = async (req, res) => {
 exports.getProduct = async (req, res) => {
   try {
     const product = await Product.findById(req.params.id);
-    
+
     if (!product) {
       return res.status(404).json({ error: 'Produto não encontrado' });
     }
-    
+
+    // ✅ ADICIONA campo 'image' para Lovable
+    adicionarImagePrincipal(product);
+
     res.json({ success: true, product });
   } catch (error) {
     console.error('Erro ao buscar produto:', error);
@@ -158,13 +184,13 @@ exports.getProduct = async (req, res) => {
 // ==========================================
 exports.updateProduct = async (req, res) => {
   try {
-    const { name, description, price, base_price, discount, category, images, promotion, brand, tags, cost_price, featured, active, total_stock, variants } = req.body;    
+    const { name, description, price, base_price, discount, category, images, promotion, brand, tags, cost_price, featured, active, total_stock, variants } = req.body;
     const product = await Product.findById(req.params.id);
-    
+
     if (!product) {
       return res.status(404).json({ error: 'Produto não encontrado' });
     }
-    
+
     // Atualizar campos básicos
     if (name) product.name = name;
     if (description !== undefined) product.description = description;
@@ -179,7 +205,7 @@ exports.updateProduct = async (req, res) => {
     if (featured !== undefined) product.featured = featured;
     if (active !== undefined) product.active = active;
     if (base_price !== undefined) product.base_price = base_price;
-    if (total_stock !== undefined) product.total_stock = total_stock;    
+    if (total_stock !== undefined) product.total_stock = total_stock;
 
     // ✅ Validar images - deve ser array de objetos
     if (images !== undefined) {
@@ -191,8 +217,8 @@ exports.updateProduct = async (req, res) => {
         }));
         product.images = validImages;
       } else if (typeof images === 'string') {
-        return res.status(400).json({ 
-          error: 'Campo images deve ser um array de objetos com estrutura: [{url, alt, isMain}]' 
+        return res.status(400).json({
+          error: 'Campo images deve ser um array de objetos com estrutura: [{url, alt, isMain}]'
         });
       }
     }
@@ -219,7 +245,7 @@ exports.updateProduct = async (req, res) => {
           if (updatedVariant.color !== undefined) existingVariant.color = updatedVariant.color;
           if (updatedVariant.colorHex !== undefined) existingVariant.colorHex = updatedVariant.colorHex;
           if (updatedVariant.size !== undefined) existingVariant.size = updatedVariant.size;
-          
+
           // ✅ Atualiza images da variante
           if (updatedVariant.images !== undefined) {
             existingVariant.images = normalizarImagens(updatedVariant.images, existingVariant.name || product.name);
@@ -227,12 +253,15 @@ exports.updateProduct = async (req, res) => {
         }
       });
     }
-    
+
     if (promotion) product.promotion = promotion;
-    
+
     product.updatedAt = new Date();
     await product.save();
-    
+
+    // ✅ ADICIONA campo 'image' para Lovable
+    adicionarImagePrincipal(product);
+
     res.json({ success: true, product });
   } catch (error) {
     console.error('Erro ao atualizar produto:', error);
@@ -246,11 +275,11 @@ exports.updateProduct = async (req, res) => {
 exports.deleteProduct = async (req, res) => {
   try {
     const product = await Product.findByIdAndDelete(req.params.id);
-    
+
     if (!product) {
       return res.status(404).json({ error: 'Produto não encontrado' });
     }
-    
+
     res.json({ success: true, message: 'Produto deletado com sucesso' });
   } catch (error) {
     console.error('Erro ao deletar produto:', error);
@@ -266,12 +295,12 @@ exports.deleteProduct = async (req, res) => {
 exports.addVariant = async (req, res) => {
   try {
     const { name, sku, price, discount, color, colorHex, size, stock, images } = req.body;
-    
+
     const product = await Product.findById(req.params.id);
     if (!product) {
       return res.status(404).json({ error: 'Produto não encontrado' });
     }
-    
+
     const variant = {
       id: novoIdVariacao(),
       images: normalizarImagens(images, name || product.name),
@@ -284,10 +313,10 @@ exports.addVariant = async (req, res) => {
       size: size || '',
       stock: stock || 0
     };
-    
+
     product.variants.push(variant);
     await product.save();
-    
+
     res.status(201).json({
       success: true,
       variant_id: variant.id,
@@ -305,17 +334,17 @@ exports.updateVariant = async (req, res) => {
   try {
     const { id, variantId } = req.params;
     const { name, sku, price, discount, color, colorHex, size, stock, images } = req.body;
-    
+
     const product = await Product.findById(id);
     if (!product) {
       return res.status(404).json({ error: 'Produto não encontrado' });
     }
-    
+
     const variant = product.variants.find(v => v.id === variantId);
     if (!variant) {
       return res.status(404).json({ error: 'Variação não encontrada' });
     }
-    
+
     // Atualizar campos
     if (name) variant.name = name;
     if (sku) variant.sku = sku;
@@ -327,9 +356,9 @@ exports.updateVariant = async (req, res) => {
     if (stock !== undefined) variant.stock = stock;
     // ✅ Imagens da variação (antes eram ignoradas nesta rota)
     if (images !== undefined) variant.images = normalizarImagens(images, variant.name || product.name);
-    
+
     await product.save();
-    
+
     res.json({ success: true, variant });
   } catch (error) {
     console.error('Erro ao atualizar variação:', error);
@@ -341,21 +370,21 @@ exports.updateVariant = async (req, res) => {
 exports.deleteVariant = async (req, res) => {
   try {
     const { id, variantId } = req.params;
-    
+
     const product = await Product.findById(id);
     if (!product) {
       return res.status(404).json({ error: 'Produto não encontrado' });
     }
-    
+
     const initialLength = product.variants.length;
     product.variants = product.variants.filter(v => v.id !== variantId);
-    
+
     if (product.variants.length === initialLength) {
       return res.status(404).json({ error: 'Variação não encontrada' });
     }
-    
+
     await product.save();
-    
+
     res.json({ success: true, message: 'Variação deletada com sucesso' });
   } catch (error) {
     console.error('Erro ao deletar variação:', error);
@@ -368,28 +397,28 @@ exports.updateVariantStock = async (req, res) => {
   try {
     const { id, variantId } = req.params;
     const { stock, reason } = req.body;
-    
+
     if (stock === undefined) {
       return res.status(400).json({ error: 'Estoque é obrigatório' });
     }
-    
+
     const product = await Product.findById(id);
     if (!product) {
       return res.status(404).json({ error: 'Produto não encontrado' });
     }
-    
+
     const variant = product.variants.find(v => v.id === variantId);
     if (!variant) {
       return res.status(404).json({ error: 'Variação não encontrada' });
     }
-    
+
     const previousStock = variant.stock;
     variant.stock = stock;
-    
+
     await product.save();
-    
-    res.json({ 
-      success: true, 
+
+    res.json({
+      success: true,
       variant,
       movement: {
         previous_stock: previousStock,
@@ -411,13 +440,13 @@ exports.uploadVariantImage = async (req, res) => {
   try {
     const { id, variantId } = req.params;
     const { base64, filename, alt } = req.body;
-    
+
     if (!base64 || !filename) {
       return res.status(400).json({ error: 'base64 e filename são obrigatórios' });
     }
-    
+
     const { put } = require('@vercel/blob');
-    
+
     const base64Data = base64.includes(',') ? base64.split(',')[1] : base64;
     const buffer = Buffer.from(base64Data, 'base64');
 
@@ -426,30 +455,30 @@ exports.uploadVariantImage = async (req, res) => {
       token: process.env.BLOB_READ_WRITE_TOKEN,
       addRandomSuffix: true
     });
-    
+
     const product = await Product.findById(id);
     if (!product) {
       return res.status(404).json({ error: 'Produto não encontrado' });
     }
-    
+
     const variant = product.variants.find(v => v.id === variantId);
     if (!variant) {
       return res.status(404).json({ error: 'Variação não encontrada' });
     }
-    
+
     const imageObject = {
       url: blob.url,
       alt: alt || variant.name,
       isMain: !variant.images || variant.images.length === 0
     };
-    
+
     if (!variant.images) {
       variant.images = [];
     }
-    
+
     variant.images.push(imageObject);
     await product.save();
-    
+
     res.json({
       success: true,
       image: imageObject,
@@ -469,26 +498,26 @@ exports.updateVariantPrice = async (req, res) => {
   try {
     const { id, variantId } = req.params;
     const { price, discount } = req.body;
-    
+
     if (price === undefined && discount === undefined) {
       return res.status(400).json({ error: 'price ou discount é obrigatório' });
     }
-    
+
     const product = await Product.findById(id);
     if (!product) {
       return res.status(404).json({ error: 'Produto não encontrado' });
     }
-    
+
     const variant = product.variants.find(v => v.id === variantId);
     if (!variant) {
       return res.status(404).json({ error: 'Variação não encontrada' });
     }
-    
+
     if (price !== undefined) variant.price = price;
     if (discount !== undefined) variant.discount = discount;
-    
+
     await product.save();
-    
+
     res.json({ success: true, variant });
   } catch (error) {
     console.error('Erro ao atualizar preço da variação:', error);
@@ -502,14 +531,14 @@ exports.updateVariantPrice = async (req, res) => {
 exports.uploadImage = async (req, res) => {
   try {
     const { base64, filename, productId, alt } = req.body;
-    
+
     if (!base64 || !filename) {
       return res.status(400).json({ error: 'base64 e filename são obrigatórios' });
     }
-    
+
     // Importar put do Vercel Blob
     const { put } = require('@vercel/blob');
-    
+
     // Converter base64 pra buffer
     const base64Data = base64.includes(',') ? base64.split(',')[1] : base64;
     const buffer = Buffer.from(base64Data, 'base64');
@@ -520,26 +549,26 @@ exports.uploadImage = async (req, res) => {
       token: process.env.BLOB_READ_WRITE_TOKEN,
       addRandomSuffix: true
     });
-    
+
     // Se tem productId, adiciona a imagem ao produto
     if (productId) {
       const product = await Product.findById(productId);
-      
+
       if (!product) {
         return res.status(404).json({ error: 'Produto não encontrado' });
       }
-      
+
       // Cria objeto de imagem com estrutura correta
       const imageObject = {
         url: blob.url,
         alt: alt || product.name,
         isMain: product.images.length === 0 // Primeira imagem é principal
       };
-      
+
       // Adiciona ao array
       product.images.push(imageObject);
       await product.save();
-      
+
       return res.json({
         success: true,
         image: imageObject,
@@ -547,7 +576,7 @@ exports.uploadImage = async (req, res) => {
         message: 'Imagem enviada e adicionada ao produto'
       });
     }
-    
+
     // Se não tem productId, só retorna a imagem
     res.json({
       success: true,
@@ -571,25 +600,25 @@ exports.addProductImage = async (req, res) => {
   try {
     const { imageUrl, alt, isMain } = req.body;
     const productId = req.params.id;
-    
+
     if (!imageUrl) {
       return res.status(400).json({ error: 'imageUrl é obrigatório' });
     }
-    
+
     const product = await Product.findById(productId);
     if (!product) {
       return res.status(404).json({ error: 'Produto não encontrado' });
     }
-    
+
     const imageObject = {
       url: imageUrl,
       alt: alt || product.name,
       isMain: isMain !== undefined ? isMain : product.images.length === 0
     };
-    
+
     product.images.push(imageObject);
     await product.save();
-    
+
     res.json({
       success: true,
       image: imageObject,
@@ -606,23 +635,23 @@ exports.updateProductStock = async (req, res) => {
   try {
     const { total_stock } = req.body;
     const productId = req.params.id;
-    
+
     if (total_stock === undefined) {
       return res.status(400).json({ error: 'total_stock é obrigatório' });
     }
-    
+
     const product = await Product.findById(productId);
     if (!product) {
       return res.status(404).json({ error: 'Produto não encontrado' });
     }
-    
+
     const previousStock = product.total_stock || 0;
     product.total_stock = total_stock;
-    
+
     console.log('✅ Stock do produto atualizado:', { previousStock, newStock: total_stock });
-    
+
     await product.save();
-    
+
     res.json({
       success: true,
       product,
