@@ -445,16 +445,13 @@ exports.uploadVariantImage = async (req, res) => {
       return res.status(400).json({ error: 'base64 e filename são obrigatórios' });
     }
 
-    const { put } = require('@vercel/blob');
+    const { uploadImage } = require('../services/cloudinary');
 
     const base64Data = base64.includes(',') ? base64.split(',')[1] : base64;
     const buffer = Buffer.from(base64Data, 'base64');
 
-    const blob = await put(filename, buffer, {
-      access: 'public',
-      token: process.env.BLOB_READ_WRITE_TOKEN,
-      addRandomSuffix: true
-    });
+    const blob = await uploadImage(buffer, filename);
+    blob.url = blob.secure_url;
 
     const product = await Product.findById(id);
     if (!product) {
@@ -536,19 +533,16 @@ exports.uploadImage = async (req, res) => {
       return res.status(400).json({ error: 'base64 e filename são obrigatórios' });
     }
 
-    // Importar put do Vercel Blob
-    const { put } = require('@vercel/blob');
+    // Upload via Cloudinary
+    const { uploadImage: uploadToCloudinary } = require('../services/cloudinary');
 
     // Converter base64 pra buffer
     const base64Data = base64.includes(',') ? base64.split(',')[1] : base64;
     const buffer = Buffer.from(base64Data, 'base64');
 
-    // Upload pro Vercel Blob
-    const blob = await put(filename, buffer, {
-      access: 'public',
-      token: process.env.BLOB_READ_WRITE_TOKEN,
-      addRandomSuffix: true
-    });
+    // Upload pro Cloudinary
+    const blob = await uploadToCloudinary(buffer, filename);
+    blob.url = blob.secure_url;
 
     // Se tem productId, adiciona a imagem ao produto
     if (productId) {
@@ -585,7 +579,7 @@ exports.uploadImage = async (req, res) => {
         alt: alt || filename,
         isMain: true
       },
-      filename: blob.filename
+      filename: blob.public_id
     });
   } catch (error) {
     console.error('Upload error:', error);
