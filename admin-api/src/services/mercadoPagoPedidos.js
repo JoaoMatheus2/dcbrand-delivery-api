@@ -7,6 +7,8 @@ const Order = require('../models/Order');
 const Product = require('../models/Product');
 const emailService = require('./emailService');
 const superFrete = require('./superFrete');
+const { normalizarItens, apenasProdutos, itensCompletos, repararItens, resumoItens } =
+  require('./itensPedido');
 
 const MP_API = 'https://api.mercadopago.com';
 
@@ -45,20 +47,37 @@ async function buscarPagamento(paymentId) {
   return r.data;
 }
 
-// Monta um pedido mínimo a partir do pagamento (quando o site não chegou a enviar o pedido)
-function pedidoDoPagamento(p) {
+// Itens que vieram junto do pagamento: metadata do checkout (com variação) ou
+// additional_info do Mercado Pago (título já traz produto + variação; frete/taxa
+// vêm como item e são descartados aqui).
+function itensDoPagamento(p) {
   const meta = p.metadata || {};
-  const itensMeta = Array.isArray(meta.items) ? meta.items : [];
-  const itensMP = p.additional_info?.items || [];
-  const itens = (itensMeta.length ? itensMeta : itensMP).map(i => ({
-    productId: i.product_id || i.productId || undefined,
-    variantId: i.variant_id || i.variantId || undefined,
-    productName: i.name || i.title || 'Produto',
-    variantName: i.variant_name || undefined,
-    price: Number(i.price ?? i.unit_price ?? 0),
-    finalPrice: Number(i.price ?? i.unit_price ?? 0),
-    quantity: Number(i.quantity || 1)
-  }));
+  const daMeta = apenasProdutos(normalizarItens(meta.items));
+  if (itensCompletos(daMeta)) return daMeta;
+  const doMP = apenasProdutos(normalizarItens(p.additional_info?.items));
+  return itensCompletos(doMP) ? doMP : (daMeta.length ? daMeta : doMP);
+}
+
+// Última fonte dos itens: a merchant_order guarda os itens da preferência,
+// mesmo quando o pagamento não traz additional_info nem metadata completa.
+async function itensDaMerchantOrder(p) {
+  const id = p.order?.id;
+  if (!id) return [];
+  try {
+    const r = await axios.get(`${MP_API}/merchant_orders/${id}`, {
+      headers: { Authorization: `Bearer ${token()}` },
+      timeout: 15000
+    });
+    return apenasProdutos(normalizarItens(r.data?.items));
+  } catch (e) {
+    console.error('Itens da merchant_order não buscados:', e.response?.status || e.message);
+    return [];
+  }
+}
+
+// Monta um pedido mínimo a partir do pagamento (quando o site não chegou a enviar o pedido)
+function pedidoDoPagamento(p, itens) {
+  const meta = p.metadata || {};
   const total = Number(p.transaction_amount || meta.total || 0);
   const frete = Number(meta.delivery_fee || 0);
   return {
@@ -97,9 +116,17 @@ function dadosDeEnvio(meta) {
   return d;
 }
 
-// Pedido enviado pelo site pode chegar sem endereço/serviço/CPF: completa com o que veio no pagamento
-function completarComPagamento(order, p) {
+// Pedido enviado pelo site pode chegar sem endereço/serviço/CPF — e, o principal,
+// sem o nome dos produtos: completa/repara com o que veio no pagamento.
+// Devolve true se os itens mudaram (para reenviar o aviso corrigido à loja).
+function completarComPagamento(order, p, itensFonte) {
   const meta = p.metadata || {};
+  const atuais = (order.items || []).map(i => i.toObject?.() || i);
+  const { itens, mudou } = repararItens(atuais, itensFonte || itensDoPagamento(p));
+  if (mudou) {
+    order.items = itens;
+    console.log(`Pedido ${order.externalReference}: itens completados pelo Mercado Pago — ${resumoItens(itens)}`);
+  }
   if (!order.shippingAddress?.zipCode) {
     const end = superFrete.normalizarEndereco(meta.shipping_address);
     if (end) order.shippingAddress = end;
@@ -116,6 +143,7 @@ function completarComPagamento(order, p) {
     order.customer.cpf = meta.customer_cpf || p.payer?.identification?.number || undefined;
   }
   if (!order.customer.phone && meta.customer_phone) order.customer.phone = meta.customer_phone;
+  return mudou;
 }
 
 // A conta do Mercado Pago recebe também pagamentos que não são da loja (Pix avulso,
@@ -141,10 +169,25 @@ async function processarPagamento(paymentId) {
   if (!order && !ehPagamentoDaLoja(p)) {
     return { order: null, status: p.status, ignorado: true };
   }
+
+  // O que foi comprado: metadata/additional_info do pagamento e, se ainda faltar
+  // nome de produto, os itens da merchant_order (preferência).
+  let itensFonte = itensDoPagamento(p);
+  const itensAtuais = order ? (order.items || []).map(i => i.toObject?.() || i) : [];
+  if (!itensCompletos(itensFonte) && !itensCompletos(itensAtuais)) {
+    const daMerchantOrder = await itensDaMerchantOrder(p);
+    if (itensCompletos(daMerchantOrder)) itensFonte = daMerchantOrder;
+  }
+
+  let itensReparados = false;
   if (!order) {
-    order = new Order(pedidoDoPagamento(p));
+    order = new Order(pedidoDoPagamento(p, itensFonte));
   } else {
-    completarComPagamento(order, p);
+    itensReparados = completarComPagamento(order, p, itensFonte);
+  }
+  if (!itensCompletos((order.items || []).map(i => i.toObject?.() || i))) {
+    console.warn(`Pedido ${ref}: pagamento aprovado sem nome de produto nos itens ` +
+      '(o checkout enviou item genérico?). A loja não vai saber o que separar.');
   }
 
   const mapa = STATUS[p.status] || { paymentStatus: 'pending', status: 'pending' };
@@ -191,18 +234,33 @@ async function processarPagamento(paymentId) {
 
   await order.save();
 
-  if (aprovouAgora && !order.emailsSent) {
+  // Aviso à loja (com os itens) + confirmação ao cliente. Só marca como enviado se
+  // o envio realmente saiu: se o e-mail falhar, a próxima sincronização tenta de novo
+  // em vez de a loja ficar sem saber da venda.
+  const aprovado = p.status === 'approved' || order.paymentStatus === 'approved';
+  if (aprovado && !order.emailsSent) {
     try {
       await emailService.sendSaleNotificationToAdmin(order);
       await emailService.sendOrderConfirmationToCustomer(order);
       order.emailsSent = true;
       await order.save();
     } catch (e) {
-      console.error('E-mail do pedido não enviado (o pedido foi registrado):', e.message);
+      console.error('E-mail do pedido não enviado (o pedido foi registrado; ' +
+        'será tentado de novo na sincronização):', e.message);
+    }
+  } else if (aprovado && itensReparados && !order.correctedItemsEmailSent) {
+    // O aviso original saiu sem os itens; agora que eles foram recuperados do
+    // Mercado Pago, manda o aviso corrigido uma única vez.
+    try {
+      await emailService.sendSaleNotificationToAdmin(order, { corrigido: true });
+      order.correctedItemsEmailSent = true;
+      await order.save();
+    } catch (e) {
+      console.error('E-mail corrigido do pedido não enviado:', e.message);
     }
   }
 
-  return { order, status: p.status, aprovouAgora };
+  return { order, status: p.status, aprovouAgora, itensReparados };
 }
 
 // Busca os pagamentos dos últimos N dias no Mercado Pago e processa cada um
@@ -230,6 +288,7 @@ async function sincronizar(dias = 7) {
         }
         resultados.push({ payment_id: p.id, status, valor: p.transaction_amount, data: p.date_created,
                           pedido: order.externalReference, total: order.total,
+                          itens: resumoItens((order.items || []).map(i => i.toObject?.() || i)) || null,
                           etiqueta: order.shipping_id || null, erro_etiqueta: order.shipping_error || null });
       } catch (e) {
         resultados.push({ payment_id: p.id, status: p.status, valor: p.transaction_amount, erro: e.message });

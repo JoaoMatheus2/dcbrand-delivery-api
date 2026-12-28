@@ -21,11 +21,17 @@ export default function Sidebar() {
         >
           📦 Produtos
         </Link>
-        <Link 
-          to="/estoque" 
+        <Link
+          to="/estoque"
           className={`nav-link ${isActive('/estoque') ? 'active' : ''}`}
         >
           📋 Estoque
+        </Link>
+        <Link
+          to="/pedidos"
+          className={`nav-link ${isActive('/pedidos') ? 'active' : ''}`}
+        >
+          🧾 Pedidos
         </Link>
       </nav>
     </aside>

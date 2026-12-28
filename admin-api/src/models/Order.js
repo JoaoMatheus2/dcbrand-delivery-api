@@ -32,6 +32,7 @@ const orderSchema = new mongoose.Schema({
   mpStatusDetail: String,
   stockDecremented: { type: Boolean, default: false }, // estoque já baixado (evita baixar 2x)
   emailsSent: { type: Boolean, default: false },
+  correctedItemsEmailSent: { type: Boolean, default: false }, // aviso corrigido (com itens) já reenviado à loja
 
   // Cliente
   customer: {

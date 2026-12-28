@@ -50,10 +50,10 @@ git push origin main
 
 ```
 Key: MERCADO_PAGO_ACCESS_TOKEN
-Value: APP_USR-1349681792235867-101315-9bdb6622ece8bf412b3cc0fdfb4dc4e3-3759519861
+Value: APP_USR-... (token real só nas variáveis de ambiente da Vercel)
 
 Key: MERCADO_PAGO_PUBLIC_KEY
-Value: APP_USR-c1eddfc7-1f52-418f-883c-489e8a96a656
+Value: APP_USR-... (token real só nas variáveis de ambiente da Vercel)
 ```
 
 5. Clique **Save** em cada

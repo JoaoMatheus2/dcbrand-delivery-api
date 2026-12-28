@@ -1,0 +1,140 @@
+.orders-page {
+  max-width: 1000px;
+}
+
+.orders-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  margin-bottom: 2rem;
+}
+
+.orders-header h1 {
+  margin: 0;
+}
+
+.btn-sync {
+  background: var(--color-primary);
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  padding: 0.75rem 1.25rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-sync:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.success-message {
+  background: #ecfdf5;
+  color: #065f46;
+  border: 1px solid #a7f3d0;
+  border-radius: 8px;
+  padding: 0.75rem 1rem;
+  margin-bottom: 1rem;
+}
+
+.orders-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+
+.order-card {
+  background: white;
+  padding: 1.5rem;
+  border-radius: 12px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+  border-top: 4px solid var(--color-primary);
+}
+
+.order-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+
+.order-date {
+  display: block;
+  color: var(--color-text-light);
+  font-size: 0.85rem;
+  margin-top: 0.25rem;
+}
+
+.order-status {
+  text-align: right;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.order-items h3 {
+  margin: 0 0 0.75rem;
+  font-size: 1rem;
+}
+
+.order-items table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.order-items th {
+  background: #f0f0f0;
+  padding: 0.5rem;
+  text-align: left;
+  font-size: 0.85rem;
+}
+
+.order-items td {
+  padding: 0.5rem;
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: middle;
+}
+
+.order-item-img {
+  width: 44px;
+  height: 44px;
+  object-fit: cover;
+  border-radius: 6px;
+  vertical-align: middle;
+  margin-right: 0.75rem;
+}
+
+.order-item-variant {
+  display: block;
+  color: var(--color-text-light);
+  font-size: 0.85rem;
+}
+
+.order-items-missing {
+  color: #b91c1c;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 8px;
+  padding: 0.75rem 1rem;
+}
+
+.order-values {
+  color: var(--color-text-light);
+  margin: 0.75rem 0 0;
+}
+
+.order-customer {
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--color-border);
+}
+
+.order-customer p {
+  margin: 0.25rem 0;
+}
+
+.order-address {
+  color: var(--color-text-light);
+}

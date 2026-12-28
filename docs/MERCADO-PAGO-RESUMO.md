@@ -7,8 +7,8 @@
 ### ✅ 1. CREDENCIAIS CONFIGURADAS
 
 ```
-Access Token:   APP_USR-1349681792235867-101315-9bdb6622ece8bf412b3cc0fdfb4dc4e3-3759519861
-Public Key:     APP_USR-c1eddfc7-1f52-418f-883c-489e8a96a656
+Access Token:   APP_USR-... (token real só nas variáveis de ambiente da Vercel)
+Public Key:     APP_USR-... (token real só nas variáveis de ambiente da Vercel)
 User ID:        3759519861
 Ambiente:       SANDBOX (Teste)
 ```
@@ -145,8 +145,8 @@ const handlePagamento = async () => {
 ### Adicionar estas variáveis em Vercel:
 
 ```
-MERCADO_PAGO_ACCESS_TOKEN = APP_USR-1349681792235867-101315-9bdb6622ece8bf412b3cc0fdfb4dc4e3-3759519861
-MERCADO_PAGO_PUBLIC_KEY = APP_USR-c1eddfc7-1f52-418f-883c-489e8a96a656
+MERCADO_PAGO_ACCESS_TOKEN = APP_USR-... (token real só nas variáveis de ambiente da Vercel)
+MERCADO_PAGO_PUBLIC_KEY = APP_USR-... (token real só nas variáveis de ambiente da Vercel)
 ```
 
 ### Depois fazer Redeploy:

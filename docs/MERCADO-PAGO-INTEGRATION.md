@@ -3,8 +3,8 @@
 ## 📋 Dados da Conta
 
 ```
-Access Token: APP_USR-1349681792235867-101315-9bdb6622ece8bf412b3cc0fdfb4dc4e3-3759519861
-Public Key:   APP_USR-c1eddfc7-1f52-418f-883c-489e8a96a656
+Access Token: APP_USR-... (token real só nas variáveis de ambiente da Vercel)
+Public Key:   APP_USR-... (token real só nas variáveis de ambiente da Vercel)
 User ID:      3759519861
 Ambiente:     SANDBOX (teste)
 ```
@@ -25,14 +25,18 @@ const handlePagamento = async () => {
     customer_name: form.nome,
     customer_email: form.email,
     customer_phone: form.telefone,
-    items: [
-      {
-        name: "Produtos DC Brand",
-        quantity: 1,
-        price: subtotal,
-        picture_url: "https://dcbrand.lovable.app/products.jpg"
-      }
-    ],
+    // ⚠️ Envie CADA produto do carrinho, com nome e variação. Um item genérico
+    // ("Produtos DC Brand", price: subtotal) faz a loja receber o pedido sem
+    // saber o que foi comprado.
+    items: carrinho.map(item => ({
+      product_id: item.productId,
+      variant_id: item.variantId,
+      name: item.name,                 // ex.: "Gloss KIKO Milano"
+      variant_name: item.variantName,  // ex.: "Cor 33"
+      quantity: item.quantity,
+      price: item.price,
+      picture_url: item.image
+    })),
     subtotal: subtotal,
     delivery_fee: delivery_fee,
     card_tax: card_tax,
@@ -72,9 +76,10 @@ Content-Type: application/json
   "customer_phone": "85987654321",
   "items": [
     {
-      "name": "Produtos DC Brand",
+      "name": "Gloss KIKO Milano",
+      "variant_name": "Cor 33",
       "quantity": 1,
-      "price": 500.00
+      "price": 134.90
     }
   ],
   "subtotal": 500.00,
@@ -166,7 +171,7 @@ export function PagamentoStep() {
       customer_name: "João Silva",
       customer_email: "joao@example.com",
       customer_phone: "85987654321",
-      items: [{ name: "Compra DC Brand", quantity: 1, price: 500 }],
+      items: carrinho.map(i => ({ name: i.name, variant_name: i.variantName, quantity: i.quantity, price: i.price })),
       subtotal: 500,
       delivery_fee: 14,
       card_tax: 12.50,
