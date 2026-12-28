@@ -136,6 +136,8 @@ app.get('/health', async (req, res) => {
     config: {
       JWT_SECRET: tem('JWT_SECRET'),
       MERCADO_PAGO_ACCESS_TOKEN: tem('MERCADO_PAGO_ACCESS_TOKEN'),
+      ADMIN_EMAIL: tem('ADMIN_EMAIL'), // sem isso a loja não recebe o aviso de nova venda
+      EMAIL: tem('SENDGRID_API_KEY') || (tem('EMAIL_USER') && tem('EMAIL_PASS')),
       SUPERFRETE_API_KEY: tem('SUPERFRETE_API_KEY'),
       SUPERFRETE_REMETENTE_NOME: tem('SUPERFRETE_REMETENTE_NOME')
     },

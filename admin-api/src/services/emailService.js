@@ -1,6 +1,12 @@
 // admin-api/src/services/emailService.js
+// E-mails do pedido. O aviso à loja precisa dizer O QUE foi comprado (produto,
+// variação, quantidade e preço) — é com ele que a loja separa e entrega o pedido.
+//
+// Importante: falha de envio LANÇA erro (não é engolida aqui), para quem chama só
+// marcar "e-mails enviados" quando o envio realmente saiu e tentar de novo depois.
 
 const nodemailer = require('nodemailer');
+const { normalizarItens, apenasProdutos, itemCompleto, resumoItens } = require('./itensPedido');
 
 // Configurar transporte
 let transporter;
@@ -26,26 +32,84 @@ if (process.env.SENDGRID_API_KEY) {
   });
 }
 
-class EmailService {
-  
-  // 📧 Email ao Admin - Nova Venda
-  async sendSaleNotificationToAdmin(order) {
-    const itemsHtml = order.items
-      .map(item => `
+const escapar = v => String(v ?? '')
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+const reais = v => `R$ ${(Number(v) || 0).toLocaleString('pt-BR', {
+  minimumFractionDigits: 2, maximumFractionDigits: 2
+})}`;
+
+// Itens do pedido já normalizados (aceita pedidos antigos gravados com outros campos)
+function itensDoPedido(order) {
+  const brutos = (order.items || []).map(i => i.toObject?.() || i);
+  return apenasProdutos(normalizarItens(brutos));
+}
+
+function linhasItensHtml(itens) {
+  if (!itens.length || !itens.some(itemCompleto)) {
+    return `<tr><td colspan="4" style="padding: 8px; color: #B91C1C;">
+      ⚠️ Os itens deste pedido não vieram do site. Confira o pedido no painel do
+      Mercado Pago antes de separar/entregar.</td></tr>`;
+  }
+  return itens.map(item => {
+    const unitario = Number(item.finalPrice ?? item.price) || 0;
+    const qtd = Number(item.quantity) || 1;
+    return `
         <tr>
           <td style="padding: 8px; border-bottom: 1px solid #eee;">
-            <strong>${item.productName}</strong><br/>
-            ${item.variantName || ''}
+            ${item.image ? `<img src="${escapar(item.image)}" alt="" width="48" height="48"
+              style="object-fit: cover; border-radius: 6px; vertical-align: middle; margin-right: 8px;">` : ''}
+            <strong>${escapar(item.productName || 'Produto (nome não informado)')}</strong>
+            ${item.variantName ? `<br/><span style="color: #666;">Variação: ${escapar(item.variantName)}</span>` : ''}
           </td>
+          <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: center;">${qtd}x</td>
+          <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: right;">${reais(unitario)}</td>
           <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: right;">
-            ${item.quantity}x
+            <strong>${reais(unitario * qtd)}</strong>
           </td>
-          <td style="padding: 8px; border-bottom: 1px solid #eee; text-align: right;">
-            <strong>R$ ${item.finalPrice?.toFixed(2) || '0.00'}</strong>
-          </td>
-        </tr>
-      `)
-      .join('');
+        </tr>`;
+  }).join('');
+}
+
+function tabelaItensHtml(itens) {
+  return `
+              <table>
+                <thead>
+                  <tr style="background: #f0f0f0;">
+                    <th style="padding: 8px; text-align: left;">Produto</th>
+                    <th style="padding: 8px; text-align: center;">Qtd</th>
+                    <th style="padding: 8px; text-align: right;">Preço</th>
+                    <th style="padding: 8px; text-align: right;">Total</th>
+                  </tr>
+                </thead>
+                <tbody>${linhasItensHtml(itens)}
+                </tbody>
+              </table>`;
+}
+
+function itensTexto(itens) {
+  if (!itens.length || !itens.some(itemCompleto)) {
+    return 'ATENÇÃO: os itens deste pedido não vieram do site. Confira no painel do Mercado Pago.';
+  }
+  return itens.map(item => {
+    const unitario = Number(item.finalPrice ?? item.price) || 0;
+    const qtd = Number(item.quantity) || 1;
+    return `- ${qtd}x ${item.productName || 'Produto (nome não informado)'}` +
+      `${item.variantName ? ` (${item.variantName})` : ''} — ${reais(unitario)} cada, total ${reais(unitario * qtd)}`;
+  }).join('\n');
+}
+
+class EmailService {
+
+  // 📧 Email ao Admin - Nova Venda (com os itens comprados)
+  async sendSaleNotificationToAdmin(order, { corrigido = false } = {}) {
+    if (!process.env.ADMIN_EMAIL) {
+      throw new Error('ADMIN_EMAIL não configurado na admin-api: a loja não recebe o aviso de nova venda');
+    }
+    const itens = itensDoPedido(order);
+    const resumo = resumoItens(itens);
+    const numeroPedido = order.externalReference || order.orderId || 'N/A';
 
     const html = `
       <!DOCTYPE html>
@@ -70,57 +134,47 @@ class EmailService {
       <body>
         <div class="container">
           <div class="header">
-            <h1>🎉 Nova Venda!</h1>
-            <p>Pedido #${order.orderId?.substring(0, 10) || 'N/A'}</p>
+            <h1>🎉 ${corrigido ? 'Itens do pedido (aviso corrigido)' : 'Nova Venda!'}</h1>
+            <p>Pedido #${escapar(numeroPedido)}</p>
           </div>
 
           <div class="content">
+            ${corrigido ? `<p>Este é o aviso corrigido do pedido acima, agora com os itens que foram comprados.</p>` : ''}
             <div class="section">
-              <h2>👤 Cliente</h2>
-              <p>
-                <strong>${order.customer?.name || 'N/A'}</strong><br/>
-                ${order.customer?.email || 'N/A'}<br/>
-                ${order.customer?.phone || 'Sem telefone'}
-              </p>
+              <h2>📦 O que foi comprado</h2>
+              ${tabelaItensHtml(itens)}
             </div>
 
             <div class="section">
-              <h2>📦 Itens</h2>
-              <table>
-                <thead>
-                  <tr style="background: #f0f0f0;">
-                    <th style="padding: 8px; text-align: left;">Produto</th>
-                    <th style="padding: 8px; text-align: center;">Qtd</th>
-                    <th style="padding: 8px; text-align: right;">Preço</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${itemsHtml}
-                </tbody>
-              </table>
+              <h2>👤 Cliente</h2>
+              <p>
+                <strong>${escapar(order.customer?.name || 'N/A')}</strong><br/>
+                ${escapar(order.customer?.email || 'N/A')}<br/>
+                ${escapar(order.customer?.phone || 'Sem telefone')}
+              </p>
             </div>
 
             <div class="section">
               <div class="values">
                 <div>
                   <span>Subtotal:</span>
-                  <strong>R$ ${order.subtotal?.toFixed(2) || '0.00'}</strong>
+                  <strong>${reais(order.subtotal)}</strong>
                 </div>
                 ${order.shipping > 0 ? `
                 <div>
-                  <span>Frete (${order.shipping_method}):</span>
-                  <strong>R$ ${order.shipping?.toFixed(2) || '0.00'}</strong>
+                  <span>Frete (${escapar(order.shipping_service_name || order.shipping_method || 'entrega')}):</span>
+                  <strong>${reais(order.shipping)}</strong>
                 </div>
                 ` : ''}
                 ${order.discount > 0 ? `
                 <div style="color: #10B981;">
                   <span>Desconto:</span>
-                  <strong>-R$ ${order.discount?.toFixed(2) || '0.00'}</strong>
+                  <strong>-${reais(order.discount)}</strong>
                 </div>
                 ` : ''}
                 <div class="total">
                   <span>Total:</span>
-                  <strong>R$ ${order.total?.toFixed(2) || '0.00'}</strong>
+                  <strong>${reais(order.total)}</strong>
                 </div>
               </div>
             </div>
@@ -128,37 +182,55 @@ class EmailService {
             <div class="section">
               <h2>📍 Endereço de Entrega</h2>
               <p style="color: #666;">
-                ${order.shippingAddress?.street || 'N/A'}, ${order.shippingAddress?.number || 'N/A'}<br/>
-                ${order.shippingAddress?.complement ? order.shippingAddress.complement + '<br/>' : ''}
-                ${order.shippingAddress?.neighborhood || 'N/A'} - ${order.shippingAddress?.city || 'N/A'}, ${order.shippingAddress?.state || 'N/A'}<br/>
-                ${order.shippingAddress?.zipCode || 'N/A'}
+                ${escapar(order.shippingAddress?.street || 'N/A')}, ${escapar(order.shippingAddress?.number || 'N/A')}<br/>
+                ${order.shippingAddress?.complement ? escapar(order.shippingAddress.complement) + '<br/>' : ''}
+                ${escapar(order.shippingAddress?.neighborhood || 'N/A')} - ${escapar(order.shippingAddress?.city || 'N/A')}, ${escapar(order.shippingAddress?.state || 'N/A')}<br/>
+                ${escapar(order.shippingAddress?.zipCode || 'N/A')}
               </p>
             </div>
           </div>
 
           <div class="footer">
-            <p>© 2026 ${process.env.SHOP_NAME}. Não responda este email.</p>
+            <p>© 2026 ${escapar(process.env.SHOP_NAME || 'DC Brand')}. Não responda este email.</p>
           </div>
         </div>
       </body>
       </html>
     `;
 
-    try {
-      await transporter.sendMail({
-        from: process.env.EMAIL_USER,
-        to: process.env.ADMIN_EMAIL,
-        subject: `🎉 Nova Venda - Pedido #${order.orderId?.substring(0, 10) || 'N/A'}`,
-        html
-      });
-      console.log('✅ Email enviado ao admin');
-    } catch (error) {
-      console.error('❌ Erro ao enviar email:', error.message);
-    }
+    const text = [
+      corrigido ? 'Itens do pedido (aviso corrigido)' : 'Nova venda!',
+      `Pedido #${numeroPedido}`,
+      '',
+      'O que foi comprado:',
+      itensTexto(itens),
+      '',
+      `Cliente: ${order.customer?.name || 'N/A'} (${order.customer?.email || 'N/A'}, ${order.customer?.phone || 'sem telefone'})`,
+      `Subtotal: ${reais(order.subtotal)}`,
+      order.shipping > 0 ? `Frete: ${reais(order.shipping)}` : null,
+      order.discount > 0 ? `Desconto: -${reais(order.discount)}` : null,
+      `Total: ${reais(order.total)}`,
+      '',
+      `Entrega: ${order.shippingAddress?.street || 'N/A'}, ${order.shippingAddress?.number || 'N/A'} - ` +
+        `${order.shippingAddress?.neighborhood || 'N/A'}, ${order.shippingAddress?.city || 'N/A'}/${order.shippingAddress?.state || 'N/A'} ` +
+        `CEP ${order.shippingAddress?.zipCode || 'N/A'}`
+    ].filter(l => l !== null).join('\n');
+
+    await transporter.sendMail({
+      from: process.env.EMAIL_FROM || process.env.EMAIL_USER,
+      to: process.env.ADMIN_EMAIL,
+      subject: `${corrigido ? '📦 Itens do pedido' : '🎉 Nova Venda'}${resumo ? `: ${resumo}` : ''} — Pedido #${String(numeroPedido).substring(0, 20)}`,
+      html,
+      text
+    });
+    console.log(`✅ Email de nova venda enviado ao admin (${resumo || 'sem itens'})`);
   }
 
-  // 📧 Email ao Cliente - Confirmação de Compra
+  // 📧 Email ao Cliente - Confirmação de Compra (também com os itens)
   async sendOrderConfirmationToCustomer(order) {
+    if (!order.customer?.email) throw new Error('Pedido sem e-mail do cliente para confirmação');
+    const itens = itensDoPedido(order);
+    const numeroPedido = order.externalReference || order.orderId || 'N/A';
     const html = `
       <!DOCTYPE html>
       <html>
@@ -172,6 +244,7 @@ class EmailService {
           .content { padding: 20px 0; }
           .status-box { background: #10B98120; border-left: 4px solid #10B981; padding: 15px; border-radius: 4px; margin: 15px 0; }
           .status-box h3 { margin: 0 0 5px 0; color: #10B981; }
+          table { width: 100%; border-collapse: collapse; }
           .footer { text-align: center; color: #999; font-size: 12px; margin-top: 20px; padding-top: 20px; border-top: 1px solid #eee; }
         </style>
       </head>
@@ -182,19 +255,22 @@ class EmailService {
           </div>
 
           <div class="content">
-            <p>Oi <strong>${order.customer?.name || 'Cliente'}</strong>,</p>
+            <p>Oi <strong>${escapar(order.customer?.name || 'Cliente')}</strong>,</p>
             <p>Sua compra foi processada com sucesso! 🎉</p>
 
             <div class="status-box">
               <h3>Número do Pedido</h3>
               <p style="font-size: 18px; font-weight: bold; margin: 5px 0;">
-                #${order.orderId || 'N/A'}
+                #${escapar(numeroPedido)}
               </p>
             </div>
 
+            <h3>O que você comprou</h3>
+            ${tabelaItensHtml(itens)}
+
             <h3>Resumo</h3>
-            <p><strong>Total:</strong> R$ ${order.total?.toFixed(2) || '0.00'}</p>
-            <p><strong>Entrega em:</strong> ${order.shippingAddress?.city || 'N/A'}, ${order.shippingAddress?.state || 'N/A'}</p>
+            <p><strong>Total:</strong> ${reais(order.total)}</p>
+            <p><strong>Entrega em:</strong> ${escapar(order.shippingAddress?.city || 'N/A')}, ${escapar(order.shippingAddress?.state || 'N/A')}</p>
 
             <p style="color: #666; margin-top: 20px;">
               Você receberá um email quando seu pedido for enviado! 📦
@@ -210,35 +286,42 @@ class EmailService {
           </div>
 
           <div class="footer">
-            <p>© 2026 ${process.env.SHOP_NAME}. Não responda este email.</p>
+            <p>© 2026 ${escapar(process.env.SHOP_NAME || 'DC Brand')}. Não responda este email.</p>
           </div>
         </div>
       </body>
       </html>
     `;
 
-    try {
-      await transporter.sendMail({
-        from: process.env.EMAIL_USER,
-        to: order.customer?.email,
-        subject: `✅ Compra Confirmada - Pedido #${order.orderId?.substring(0, 10) || 'N/A'}`,
-        html
-      });
-      console.log(`✅ Email de confirmação enviado para ${order.customer?.email}`);
-    } catch (error) {
-      console.error('❌ Erro ao enviar email ao cliente:', error.message);
-    }
+    const text = [
+      'Compra confirmada!',
+      `Pedido #${numeroPedido}`,
+      '',
+      'O que você comprou:',
+      itensTexto(itens),
+      '',
+      `Total: ${reais(order.total)}`
+    ].join('\n');
+
+    await transporter.sendMail({
+      from: process.env.EMAIL_FROM || process.env.EMAIL_USER,
+      to: order.customer.email,
+      subject: `✅ Compra Confirmada - Pedido #${String(numeroPedido).substring(0, 20)}`,
+      html,
+      text
+    });
+    console.log(`✅ Email de confirmação enviado para ${order.customer.email}`);
   }
 
   // 📧 Resumo Diário de Vendas
   async sendDailySalesReport() {
     try {
       const Order = require('../models/Order');
-      
+
       // Pedidos de hoje
       const today = new Date();
       today.setHours(0, 0, 0, 0);
-      
+
       const orders = await Order.find({
         createdAt: { $gte: today },
         status: { $ne: 'cancelled' }
@@ -246,6 +329,10 @@ class EmailService {
 
       if (orders.length === 0) {
         console.log('📊 Nenhuma venda hoje');
+        return;
+      }
+      if (!process.env.ADMIN_EMAIL) {
+        console.error('❌ ADMIN_EMAIL não configurado: relatório diário não enviado');
         return;
       }
 
@@ -289,11 +376,11 @@ class EmailService {
               </div>
               <div class="stat-card">
                 <h3>Revenue</h3>
-                <div class="number">R$ ${totalRevenue.toLocaleString('pt-BR', { minimumFractionDigits: 0 })}</div>
+                <div class="number">${reais(totalRevenue)}</div>
               </div>
               <div class="stat-card">
                 <h3>Ticket Médio</h3>
-                <div class="number">R$ ${(totalRevenue / orders.length).toFixed(0)}</div>
+                <div class="number">${reais(totalRevenue / orders.length)}</div>
               </div>
             </div>
 
@@ -302,6 +389,7 @@ class EmailService {
               <thead>
                 <tr>
                   <th>Cliente</th>
+                  <th>Itens</th>
                   <th>Valor</th>
                   <th>Status</th>
                 </tr>
@@ -309,11 +397,12 @@ class EmailService {
               <tbody>
                 ${orders.slice(-5).map(o => `
                   <tr>
-                    <td>${o.customer?.name || 'N/A'}</td>
-                    <td>R$ ${o.total?.toFixed(2) || '0.00'}</td>
+                    <td>${escapar(o.customer?.name || 'N/A')}</td>
+                    <td>${escapar(resumoItens(itensDoPedido(o)) || 'itens não informados')}</td>
+                    <td>${reais(o.total)}</td>
                     <td>
                       ${o.paymentStatus === 'approved' ? '✅' : '⏳'}
-                      ${o.paymentStatus}
+                      ${escapar(o.paymentStatus)}
                     </td>
                   </tr>
                 `).join('')}
@@ -321,7 +410,7 @@ class EmailService {
             </table>
 
             <div class="footer">
-              <p>© 2026 ${process.env.SHOP_NAME}.</p>
+              <p>© 2026 ${escapar(process.env.SHOP_NAME || 'DC Brand')}.</p>
             </div>
           </div>
         </body>
@@ -329,7 +418,7 @@ class EmailService {
       `;
 
       await transporter.sendMail({
-        from: process.env.EMAIL_USER,
+        from: process.env.EMAIL_FROM || process.env.EMAIL_USER,
         to: process.env.ADMIN_EMAIL,
         subject: `📊 Relatório Diário - ${new Date().toLocaleDateString('pt-BR')} (${orders.length} vendas)`,
         html
@@ -343,3 +432,5 @@ class EmailService {
 }
 
 module.exports = new EmailService();
+module.exports.itensDoPedido = itensDoPedido;
+module.exports.itensTexto = itensTexto;

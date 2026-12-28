@@ -83,4 +83,23 @@ export const productService = {
   }
 }
 
+// ============================================
+// PEDIDOS (com os itens comprados)
+// ============================================
+
+export const orderService = {
+  list: (page = 1, limit = 50) => {
+    return api.get('/api/admin/orders', { params: { page, limit } })
+  },
+
+  get: (id) => {
+    return api.get(`/api/admin/orders/${id}`)
+  },
+
+  // Busca vendas recentes no Mercado Pago e completa os itens que faltarem
+  syncMercadoPago: (dias = 30) => {
+    return api.post('/api/admin/orders/sync-mercadopago', { dias })
+  }
+}
+
 export default api

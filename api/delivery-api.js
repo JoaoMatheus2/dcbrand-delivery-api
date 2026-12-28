@@ -300,14 +300,65 @@ app.post('/api/v1/deliveries/neighborhoods-by-cep', async (req, res) => {
 const ENTREGA_COM_FRETE = /correio|superfrete|\bpac\b|sedex|mini ?envio/i;
 const centavos = v => Math.round((Number(v) || 0) * 100);
 
+// O checkout pode mandar o item com nomes de campo diferentes (name/title/productName,
+// price/finalPrice/unit_price, variant/color/size...). Normalizar aqui é o que garante
+// que o Mercado Pago — e depois o painel/e-mail da loja — recebam O QUE foi comprado,
+// e não um item genérico "Produto DC Brand" com o valor do subtotal.
+const NOMES_GENERICOS = new Set([
+  'produto', 'produtos', 'item', 'itens',
+  'produto dc brand', 'produtos dc brand', 'compra dc brand', 'dc brand'
+]);
+const textoItem = v => (v == null || String(v).trim() === '' ? undefined : String(v).trim());
+const numeroItem = v => {
+  if (v == null || v === '') return undefined;
+  const n = typeof v === 'number' ? v : Number(String(v).replace(/[^\d,.-]/g, '').replace(',', '.'));
+  return Number.isFinite(n) ? n : undefined;
+};
+
+function normalizarItemCheckout(i) {
+  if (!i || typeof i !== 'object') return null;
+  const nome = textoItem(i.productName || i.product_name || i.name || i.title || i.nome ||
+    i.product?.name || i.product?.title);
+  const variacao = [...new Set([
+    textoItem(i.variantName || i.variant_name || i.variation_name || i.variation ||
+      (typeof i.variant === 'string' ? i.variant : i.variant?.name) ||
+      i.selected_variant?.name || i.selectedVariant?.name),
+    textoItem(i.color || i.cor || i.shade || i.tom),
+    textoItem(i.size || i.tamanho)
+  ].filter(Boolean))].join(' / ') || undefined;
+  const preco = numeroItem(i.finalPrice ?? i.final_price ?? i.sale_price ?? i.discounted_price ??
+    i.price ?? i.unit_price ?? i.base_price ?? i.preco ?? i.product?.price ?? i.product?.base_price) ?? 0;
+  const img = i.image || i.image_url || i.picture_url || i.thumbnail ||
+    i.product?.image || i.product?.images?.[0]?.url || i.images?.[0]?.url || i.images?.[0];
+  return {
+    product_id: textoItem(i.productId || i.product_id || i.product?.id || i.product?._id || i.id || i.sku) || null,
+    variant_id: textoItem(i.variantId || i.variant_id || i.variation_id ||
+      i.variant?.id || i.variant?._id || i.selected_variant?.id || i.selectedVariant?.id) || null,
+    name: nome && !NOMES_GENERICOS.has(nome.toLowerCase()) ? nome : null,
+    variant_name: variacao || null,
+    price: preco,
+    quantity: Math.max(1, Math.round(numeroItem(i.quantity ?? i.qty ?? i.quantidade ?? i.qtd) || 1)),
+    picture_url: textoItem(typeof img === 'string' ? img : img?.url) || null
+  };
+}
+
+function normalizarItensCheckout(body) {
+  const bruto = body?.items || body?.cart_items || body?.cart || body?.order_items || body?.produtos;
+  return Array.isArray(bruto) ? bruto.map(normalizarItemCheckout).filter(Boolean) : [];
+}
+
 /**
  * Itens cobrados no Mercado Pago: produtos + frete + taxa do cartão.
  * Se o front não mandar delivery_fee mas o total for maior que produtos + taxa, a diferença
  * vira o frete, para o valor cobrado bater com o total mostrado ao cliente.
  */
 function montarItensMP({ items, card_tax, delivery_fee, total, delivery_method, nomeServico }) {
+  // items já normalizados (normalizarItensCheckout): nome e variação vão no título,
+  // para a loja enxergar o que foi comprado também no painel do Mercado Pago
   const mp_items = items.map(item => ({
-    title: item.name || 'Produto DC Brand',
+    ...(item.product_id ? { id: String(item.variant_id || item.product_id) } : {}),
+    title: [item.name || 'Produto DC Brand', item.variant_name].filter(Boolean).join(' - ').slice(0, 256),
+    ...(item.variant_name ? { description: `Variação: ${item.variant_name}`.slice(0, 256) } : {}),
     quantity: Number(item.quantity) || 1,
     unit_price: Number(item.price) || 0,
     picture_url: item.picture_url || 'https://dcbrand.lovable.app/logo.png'
@@ -349,19 +400,29 @@ function montarItensMP({ items, card_tax, delivery_fee, total, delivery_method, 
 
 app.post('/api/v1/payments/create-preference', async (req, res) => {
   try {
-    const { order_id, customer_name, customer_email, customer_phone, customer_cpf, items, subtotal, card_tax, total,
+    const { order_id, customer_name, customer_email, customer_phone, customer_cpf, subtotal, card_tax, total,
             shipping_address, delivery_method } = req.body;
+    // itens do carrinho, normalizados (aceita items/cart/cart_items e vários nomes de campo)
+    const items = normalizarItensCheckout(req.body);
     // aceita os nomes que o front costuma usar para o frete escolhido
     const delivery_fee = req.body.delivery_fee ?? req.body.shipping_fee ?? req.body.shipping_price ?? req.body.frete;
     const servicoFrete = req.body.shipping_service_id ?? req.body.service_id ?? req.body.shipping_option?.service_id ?? null;
     const nomeServico = req.body.shipping_service_name ?? req.body.shipping_option?.service_name ?? null;
     const pacoteFrete = req.body.shipping_package ?? req.body.package ?? null;
 
-    if (!customer_email || !items || !total) {
+    if (!customer_email || !items.length || !total) {
       return res.status(400).json({
         success: false,
         error: 'Campos obrigatórios: customer_email, items, total'
       });
+    }
+    if (items.some(i => !i.name)) {
+      // Sem nome de produto a loja não sabe o que separar/entregar. Não bloqueia a
+      // venda, mas o aviso fica no log e na resposta para o checkout ser corrigido:
+      // envie cada produto do carrinho (name, variant_name, quantity, price),
+      // não um item genérico com o subtotal.
+      console.warn(`create-preference ${order_id || ''}: item sem nome de produto no carrinho. ` +
+        'O checkout precisa enviar os produtos reais em items[].');
     }
 
     const { mp_items, frete, aviso } = montarItensMP({ items, card_tax, delivery_fee, total, delivery_method, nomeServico });
@@ -415,11 +476,12 @@ app.post('/api/v1/payments/create-preference', async (req, res) => {
         shipping_service_name: nomeServico,
         shipping_package: pacoteFrete,
         shipping_address: shipping_address || null,
-        items: (items || []).map(i => ({
-          product_id: i.product_id || i.productId || null,
-          variant_id: i.variant_id || i.variantId || null,
-          name: i.name || null, variant_name: i.variant_name || i.variantName || null,
-          price: i.price || 0, quantity: i.quantity || 1
+        // itens completos (produto, variação, quantidade, preço): é daqui que o
+        // webhook monta/repara o pedido e o e-mail de nova venda para a loja
+        items: items.map(i => ({
+          product_id: i.product_id, variant_id: i.variant_id,
+          name: i.name, variant_name: i.variant_name,
+          price: i.price, quantity: i.quantity, picture_url: i.picture_url
         }))
       }
     };
@@ -554,3 +616,4 @@ app.listen(PORT, () => {
 
 module.exports = app;
 module.exports.montarItensMP = montarItensMP;
+module.exports.normalizarItensCheckout = normalizarItensCheckout;

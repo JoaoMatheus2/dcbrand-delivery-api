@@ -7,6 +7,7 @@ import Dashboard from './pages/Dashboard'
 import Products from './pages/Products'
 import ProductDetail from './pages/ProductDetail'
 import Stock from './pages/Stock'
+import Orders from './pages/Orders'
 import './App.css'
 
 export default function App() {
@@ -47,6 +48,7 @@ export default function App() {
               <Route path="/produtos" element={<Products />} />
               <Route path="/produtos/:id" element={<ProductDetail />} />
               <Route path="/estoque" element={<Stock />} />
+              <Route path="/pedidos" element={<Orders />} />
               <Route path="*" element={<Navigate to="/dashboard" />} />
             </Routes>
           </main>

@@ -1,6 +1,7 @@
 const Order = require('../models/Order');
 const Product = require('../models/Product');
 const { normalizarEndereco, criarEnvio } = require('../services/superFrete');
+const { itensDoCorpo, normalizarItens, itensCompletos, resumoItens } = require('../services/itensPedido');
 
 // Cria ou completa o pedido enviado pelo site (chave = id do pedido da loja)
 async function upsertPedidoDoSite(body, req) {
@@ -8,24 +9,29 @@ async function upsertPedidoDoSite(body, req) {
   if (!ref) throw new Error('Informe o id do pedido da loja (externalReference ou order_id) — o mesmo enviado ao Mercado Pago');
   if (!body.customer?.email || !body.customer?.name) throw new Error('customer.name e customer.email são obrigatórios');
 
-  // 🔍 LOG detalhado para debug
-  console.log(`[upsertPedidoDoSite] Recebido pedido:`, {
-    ref,
-    customer: body.customer,
-    items_count: Array.isArray(body.items) ? body.items.length : 'NÃO É ARRAY',
-    items: body.items,
-    source: body.source
-  });
+  // Normaliza os itens: o site pode mandar name/title/price/color etc., e o banco
+  // só guarda productName/variantName/finalPrice. Sem isso o nome do produto se
+  // perdia e a loja recebia o pedido sem saber o que foi comprado.
+  const itens = itensDoCorpo(body);
 
-  if (!Array.isArray(body.items) || !body.items.length) {
+  console.log(`[upsertPedidoDoSite] Recebido pedido ${ref}: ${itens.length} item(ns)` +
+    (resumoItens(itens) ? ` — ${resumoItens(itens)}` : ' — SEM NOME DE PRODUTO'));
+
+  if (!itens.length) {
     console.error(`[upsertPedidoDoSite] ERRO: items é obrigatório. Recebido:`, body.items);
     throw new Error('items é obrigatório — o carrinho não pode estar vazio');
+  }
+  if (!itensCompletos(itens)) {
+    // Não bloqueia a venda, mas deixa o problema visível no log: o checkout precisa
+    // enviar o nome (e a variação) de cada produto, não um item genérico com o subtotal.
+    console.warn(`[upsertPedidoDoSite] ATENÇÃO: pedido ${ref} chegou sem nome de produto em algum item. ` +
+      'Confira o payload do checkout (items[].name/productName).');
   }
 
   const pk = body.shippingPackage || body.shipping_package;
   const dados = {
     customer: body.customer,
-    items: body.items,
+    items: itens,
     shippingAddress: normalizarEndereco(body.shippingAddress || body.shipping_address),
     subtotal: Number(body.subtotal || 0),
     shipping: Number(body.shipping ?? body.delivery_fee ?? 0),
@@ -46,10 +52,12 @@ async function upsertPedidoDoSite(body, req) {
 
   let order = await Order.findOne({ externalReference: String(ref) });
   if (order) {
-    console.log(`[upsertPedidoDoSite] Pedido ${ref} já existe. Atualizando...`);
+    // um reenvio com itens genéricos/sem nome não apaga os itens bons já gravados
+    const itensAtuais = normalizarItens(order.items?.map(i => i.toObject?.() || i));
+    if (itensCompletos(itensAtuais) && !itensCompletos(dados.items)) delete dados.items;
     Object.assign(order, dados);
-    if (dados.items) order.items = dados.items;  // ✅ FORÇA UPDATE dos items
-} else {
+    if (dados.items) order.items = dados.items;
+  } else {
     console.log(`[upsertPedidoDoSite] Criando novo pedido ${ref}`);
     order = new Order({
       ...dados,
@@ -224,10 +232,11 @@ class OrderController {
       const b = req.body || {};
 
       if (Array.isArray(b.items)) {
-        b.items.forEach((novo, i) => {
+        // aceita name/title/price/color etc., não só os nomes do banco
+        normalizarItens(b.items).forEach((novo, i) => {
           const item = order.items[i];
-          if (!item || !novo) return;
-          for (const k of ['productId', 'variantId', 'productName', 'variantName', 'image']) {
+          if (!item) return;
+          for (const k of ['productId', 'variantId', 'productName', 'variantName', 'image', 'price', 'finalPrice', 'quantity']) {
             if (novo[k] !== undefined) item[k] = novo[k];
           }
         });
@@ -425,10 +434,10 @@ class OrderController {
         return res.status(404).json({ success: false, error: 'Pedido não encontrado' });
       }
 
-      order.items = items;
+      order.items = normalizarItens(items);
       await order.save();
 
-      console.log(`[updateOrderItems] ✅ Pedido ${orderId} atualizado com ${items.length} items`);
+      console.log(`[updateOrderItems] ✅ Pedido ${orderId} atualizado: ${resumoItens(order.items) || 'sem nome de produto'}`);
 
       res.json({
         success: true,
